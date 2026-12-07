@@ -1,0 +1,467 @@
+#!/usr/bin/env node
+/**
+ * IGDB 全量快照生成脚本。
+ *
+ * 用法：
+ *   TWITCH_CLIENT_ID=xxx TWITCH_CLIENT_SECRET=xxx \
+ *     node tools/igdb_sync/sync.mjs --out .igdb-out \
+ *     --detail-limit 50000
+ *
+ * 产物（客户端只读这些静态文件，不直连 IGDB）：
+ *   latest.json         版本信息，客户端先拉它判断是否需要更新
+ *   index/{0..7}.json   搜索索引，每条 [id, name, aliases, coverImageId]
+ *   meta/{0..255}.json  基础元数据，按 id % 256 分片
+ *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
+ *   recommend.json      热门 / 新作 / 高分 / 类型推荐
+ *   dict.json           类型 / 平台字典
+ *
+ * 设计取舍：
+ * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
+ *   screenshots、websites），20 万款只需约 400 次请求，不存在 RAW G
+ *   那种「详情要逐条拉、额度不够用」的问题。
+ * - 真正的约束是产物体积，所以详情默认只对热度最高的 5 万款生成，
+ *   其余游戏只有索引和基础元数据。
+ * - 输出按 id 取模分片，单文件控制在几 MB，避免 jsDelivr 单文件体积限制。
+ */
+
+import { mkdir, writeFile, rm } from 'node:fs/promises';
+import path from 'node:path';
+
+const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
+const IGDB_BASE = 'https://api.igdb.com/v4';
+
+const PAGE_SIZE = 500; // IGDB 单页上限
+const INDEX_SHARDS = 8;
+const META_SHARDS = 256;
+const DETAIL_SHARDS = 64;
+const DEFAULT_DETAIL_LIMIT = 50000;
+const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
+const MAX_RETRY = 4;
+
+/** 详情简介截断长度，控制产物体积 */
+const DESC_LIMIT = 1200;
+
+const args = process.argv.slice(2);
+function argValue(name, fallback) {
+  const index = args.indexOf(name);
+  return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
+}
+
+const outDir = path.resolve(argValue('--out', '.igdb-out'));
+const detailLimit = Number(argValue('--detail-limit', DEFAULT_DETAIL_LIMIT));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function log(...parts) {
+  console.log(`[igdb] ${parts.join(' ')}`);
+}
+
+async function fetchToken() {
+  const clientId = process.env.TWITCH_CLIENT_ID;
+  const clientSecret = process.env.TWITCH_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error('缺少 TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET 环境变量');
+  }
+  const url =
+    `${TWITCH_TOKEN_URL}?client_id=${encodeURIComponent(clientId)}` +
+    `&client_secret=${encodeURIComponent(clientSecret)}` +
+    '&grant_type=client_credentials';
+  const res = await fetch(url, { method: 'POST' });
+  if (!res.ok) {
+    throw new Error(`Twitch token 获取失败：${res.status} ${await res.text()}`);
+  }
+  const data = await res.json();
+  return { token: data.access_token, clientId };
+}
+
+/** 带重试的 IGDB 请求（Apicalypse 查询体） */
+async function igdb({ token, clientId }, endpoint, body) {
+  for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
+    const res = await fetch(`${IGDB_BASE}/${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Client-ID': clientId,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      body,
+    });
+    if (res.ok) return res.json();
+
+    // 429 / 5xx 退避重试；401 直接失败（token 不对，重试没用）
+    if (res.status === 429 || res.status >= 500) {
+      const wait = 800 * 2 ** attempt;
+      log(`${endpoint} ${res.status}，${wait}ms 后重试`);
+      await sleep(wait);
+      continue;
+    }
+    throw new Error(
+      `${endpoint} 请求失败：${res.status} ${await res.text()}`,
+    );
+  }
+  throw new Error(`${endpoint} 重试 ${MAX_RETRY} 次仍失败`);
+}
+
+/** 拉全部游戏（按 id 游标翻页）。一次请求即带出详情字段。 */
+async function fetchGames(auth) {
+  const games = [];
+  let cursor = 0;
+  for (;;) {
+    // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
+    const body = [
+      'fields id,name,summary,alternative_names.name,cover.image_id,',
+      'first_release_date,genres.id,genres.name,platforms.id,',
+      'total_rating,aggregated_rating,total_rating_count,hypes,',
+      'involved_companies.company.name,involved_companies.developer,',
+      'involved_companies.publisher,keywords.name,themes.name,',
+      'websites.url,websites.category,screenshots.image_id,collection.id;',
+      `where id > ${cursor} & cover != null & first_release_date != null`,
+      '& version_parent = null;',
+      'sort id asc;',
+      `limit ${PAGE_SIZE};`,
+    ].join('');
+
+    const page = await igdb(auth, 'games', body);
+    if (!Array.isArray(page) || page.length === 0) break;
+
+    games.push(...page);
+    cursor = page[page.length - 1].id;
+    if (games.length % 20000 < PAGE_SIZE) {
+      log(`已拉取 ${games.length} 条`);
+    }
+    if (page.length < PAGE_SIZE) break;
+
+    await sleep(REQUEST_GAP_MS);
+  }
+  return games;
+}
+
+/** 含中文（CJK）的字符串 */
+const CJK_RE = /[㐀-䶿一-鿿]/;
+
+/**
+ * IGDB 的类型只有英文，且固定为 24 类，直接映射成中文。
+ * 平台的名称基本是 PS5 / Xbox Series X|S 这类缩写，保留原文。
+ */
+const GENRE_ZH = {
+  1: '点击冒险',
+  2: '格斗',
+  3: '射击',
+  4: '音乐',
+  5: '平台跳跃',
+  6: '解谜',
+  7: '竞速',
+  8: '即时策略',
+  9: '角色扮演',
+  10: '模拟',
+  11: '体育',
+  12: '策略',
+  13: '回合制策略',
+  14: '战术',
+  15: '砍杀/清版',
+  16: '问答',
+  17: '弹球',
+  18: '冒险',
+  19: '独立',
+  20: '街机',
+  21: '视觉小说',
+  22: '卡牌/桌游',
+  23: 'MOBA',
+  24: '教育',
+};
+
+/** 从别名里挑一个中文名，没有返回 null */
+function pickZhName(aliases) {
+  return aliases.find((name) => CJK_RE.test(name)) ?? null;
+}
+
+/** 去重后的非空字符串列表 */
+function uniqueStrings(values, limit) {
+  const seen = new Set();
+  const result = [];
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
+function buildIndexEntry(game) {
+  const aliases = uniqueStrings(
+    (game.alternative_names ?? []).map((item) => item?.name),
+    6,
+  ).filter((name) => name !== game.name);
+  return [game.id, game.name, aliases, game.cover?.image_id ?? null];
+}
+
+function buildMetaEntry(game) {
+  const meta = { r: game.first_release_date };
+  const rating = game.total_rating ?? game.aggregated_rating;
+  if (typeof rating === 'number') meta.s = Math.round(rating * 10) / 10;
+  if (game.genres?.length) meta.g = game.genres.map((item) => item.id);
+  if (game.platforms?.length) meta.p = game.platforms.map((item) => item.id);
+  const developers = uniqueStrings(
+    (game.involved_companies ?? [])
+      .filter((item) => item?.developer)
+      .map((item) => item?.company?.name),
+    4,
+  );
+  if (developers.length) meta.d = developers;
+  if (game.collection?.id) meta.col = game.collection.id;
+  return meta;
+}
+
+/** 详情：简介、开发 / 发行、官网、标签、截图 */
+function buildDetailEntry(game) {
+  const detail = {};
+  if (game.summary) {
+    detail.desc = game.summary.trim().slice(0, DESC_LIMIT);
+  }
+
+  const companies = game.involved_companies ?? [];
+  const developers = uniqueStrings(
+    companies.filter((item) => item?.developer).map((item) => item?.company?.name),
+    4,
+  );
+  if (developers.length) detail.dev = developers;
+  const publishers = uniqueStrings(
+    companies.filter((item) => item?.publisher).map((item) => item?.company?.name),
+    4,
+  );
+  if (publishers.length) detail.pub = publishers;
+
+  // category 1 = 官方网站
+  const site = (game.websites ?? []).find((item) => item?.category === 1)?.url;
+  if (site) detail.web = site;
+
+  const rating = game.total_rating ?? game.aggregated_rating;
+  if (typeof rating === 'number' && rating > 0) detail.mc = Math.round(rating);
+
+  const tags = uniqueStrings(
+    [
+      ...(game.keywords ?? []).map((item) => item?.name),
+      ...(game.themes ?? []).map((item) => item?.name),
+    ],
+    8,
+  );
+  if (tags.length) detail.tag = tags;
+
+  const shot = (game.screenshots ?? [])[0]?.image_id;
+  if (shot) detail.bg = shot;
+
+  return detail;
+}
+
+/** 推荐分类：热门 / 新作 / 高分 / 类型 */
+function buildRecommend(games) {
+  const now = Math.floor(Date.now() / 1000);
+
+  /** 卡片字段：[id, name, coverImageId, year, rating, 中文名] */
+  const item = (game) => {
+    const meta = buildMetaEntry(game);
+    const year = meta.r ? new Date(meta.r * 1000).getUTCFullYear() : null;
+    const zhName = pickZhName(
+      uniqueStrings(
+        (game.alternative_names ?? []).map((alias) => alias?.name),
+        6,
+      ),
+    );
+    return [
+      game.id,
+      game.name,
+      game.cover?.image_id ?? null,
+      year,
+      meta.s ?? null,
+      zhName,
+    ];
+  };
+
+  const byPopularity = [...games].sort(
+    (a, b) =>
+      ((b.total_rating_count ?? 0) + (b.hypes ?? 0)) -
+      ((a.total_rating_count ?? 0) + (a.hypes ?? 0)),
+  );
+
+  const sections = [
+    {
+      key: 'hot',
+      title: '热门推荐',
+      subtitle: '玩家最近都在玩',
+      items: byPopularity.slice(0, 24).map(item),
+    },
+  ];
+
+  const released = games
+    .filter((game) => {
+      const ts = game.first_release_date;
+      return typeof ts === 'number' && ts <= now;
+    })
+    .sort((a, b) => b.first_release_date - a.first_release_date)
+    .slice(0, 24);
+  if (released.length) {
+    sections.push({
+      key: 'new',
+      title: '新作发售',
+      subtitle: '最近上市',
+      items: released.map(item),
+    });
+  }
+
+  const scored = games
+    .filter(
+      (game) =>
+        (game.total_rating ?? 0) >= 80 &&
+        (game.total_rating_count ?? 0) >= 50,
+    )
+    .sort((a, b) => b.total_rating - a.total_rating)
+    .slice(0, 24);
+  if (scored.length) {
+    sections.push({
+      key: 'top',
+      title: '高分佳作',
+      subtitle: '口碑之选',
+      items: scored.map(item),
+    });
+  }
+
+  // 类型：按快照内出现次数取前 6 个，各自取热度最高的 20 款
+  const genreCounts = new Map();
+  const genreNames = new Map();
+  for (const game of games) {
+    for (const genre of game.genres ?? []) {
+      if (typeof genre?.id !== 'number') continue;
+      genreCounts.set(genre.id, (genreCounts.get(genre.id) ?? 0) + 1);
+      if (genre.name) genreNames.set(genre.id, genre.name);
+    }
+  }
+  const topGenres = [...genreCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map((entry) => entry[0]);
+  for (const genreId of topGenres) {
+    const picks = byPopularity
+      .filter((game) =>
+        (game.genres ?? []).some((genre) => genre?.id === genreId),
+      )
+      .slice(0, 20);
+    if (picks.length === 0) continue;
+    sections.push({
+      key: `genre-${genreId}`,
+      title: GENRE_ZH[genreId] ?? genreNames.get(genreId) ?? `类型 ${genreId}`,
+      subtitle: '按类型挑选',
+      items: picks.map(item),
+    });
+  }
+
+  return { sections };
+}
+
+async function main() {
+  const auth = await fetchToken();
+  log('token 获取成功');
+
+  log('拉取字典');
+  const [genres, platforms] = await Promise.all([
+    igdb(auth, 'genres', 'fields id,name;limit 500;'),
+    igdb(auth, 'platforms', 'fields id,name,abbreviation;limit 500;'),
+  ]);
+
+  log('拉取游戏列表');
+  const games = await fetchGames(auth);
+  log(`共 ${games.length} 款`);
+
+  const indexShards = Array.from({ length: INDEX_SHARDS }, () => []);
+  const metaShards = Array.from({ length: META_SHARDS }, () => ({}));
+
+  for (const game of games) {
+    indexShards[game.id % INDEX_SHARDS].push(buildIndexEntry(game));
+    const meta = buildMetaEntry(game);
+    if (meta.r || meta.s || meta.d?.length) {
+      metaShards[game.id % META_SHARDS][String(game.id)] = meta;
+    }
+  }
+
+  // 详情只对热度最高的 N 款生成，控制产物体积
+  const detailShards = Array.from({ length: DETAIL_SHARDS }, () => ({}));
+  const detailTargets = [...games]
+    .sort(
+      (a, b) =>
+        (b.total_rating_count ?? 0) - (a.total_rating_count ?? 0),
+    )
+    .slice(0, detailLimit > 0 ? detailLimit : games.length);
+  for (const game of detailTargets) {
+    const detail = buildDetailEntry(game);
+    if (Object.keys(detail).length > 0) {
+      detailShards[game.id % DETAIL_SHARDS][String(game.id)] = detail;
+    }
+  }
+  log(`详情覆盖 ${detailTargets.length} 款`);
+
+  await rm(outDir, { recursive: true, force: true });
+  await mkdir(path.join(outDir, 'index'), { recursive: true });
+  await mkdir(path.join(outDir, 'meta'), { recursive: true });
+  await mkdir(path.join(outDir, 'detail'), { recursive: true });
+
+  log('写索引分片');
+  for (let i = 0; i < INDEX_SHARDS; i++) {
+    await writeFile(
+      path.join(outDir, 'index', `${i}.json`),
+      JSON.stringify(indexShards[i]),
+    );
+  }
+
+  log('写元数据分片');
+  for (let i = 0; i < META_SHARDS; i++) {
+    await writeFile(
+      path.join(outDir, 'meta', `${i}.json`),
+      JSON.stringify(metaShards[i]),
+    );
+  }
+
+  log('写详情分片');
+  for (let i = 0; i < DETAIL_SHARDS; i++) {
+    await writeFile(
+      path.join(outDir, 'detail', `${i}.json`),
+      JSON.stringify(detailShards[i]),
+    );
+  }
+
+  const dict = {
+    genres: Object.fromEntries(
+      genres.map((item) => [item.id, GENRE_ZH[item.id] ?? item.name]),
+    ),
+    platforms: Object.fromEntries(
+      platforms.map((item) => [item.id, item.name]),
+    ),
+  };
+  await writeFile(path.join(outDir, 'dict.json'), JSON.stringify(dict));
+
+  log('生成推荐分类');
+  const recommend = buildRecommend(games);
+  await writeFile(
+    path.join(outDir, 'recommend.json'),
+    JSON.stringify(recommend),
+  );
+
+  const version = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const latest = {
+    v: version,
+    source: 'igdb',
+    count: games.length,
+    indexShards: INDEX_SHARDS,
+    metaShards: META_SHARDS,
+    detailShards: DETAIL_SHARDS,
+  };
+  await writeFile(path.join(outDir, 'latest.json'), JSON.stringify(latest));
+
+  log(`完成：${games.length} 款，版本 ${version}`);
+}
+
+main().catch((error) => {
+  console.error(`[igdb] 失败：${error?.message ?? error}`);
+  process.exit(1);
+});

@@ -1,0 +1,76 @@
+name: IGDB 快照同步
+
+# 每天北京时间 4:17 跑一次（UTC 20:17，避开整点的排队高峰）。
+# 产物写在 data/ 下，客户端经 jsDelivr 读取。
+#
+# 为什么跑在这个仓库而不是主仓库：
+# 主仓库是私有仓库，Actions 一直排队拿不到 runner；本仓库是公开仓库，
+# 配额独立且免费。脚本源码在 PR 仓库 tools/igdb_sync，改完要同步到这里。
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+    inputs:
+      detail_limit:
+        description: '详情覆盖的游戏数（0 表示全部）'
+        default: '50000'
+
+concurrency:
+  group: igdb-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 生成快照
+        env:
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+        # IGDB 全量约 20 万款、400 次请求；详情默认覆盖热度最高的 5 万款，
+        # 控制产物体积在 70MB 左右。
+        run: node sync.mjs --out data --detail-limit ${{ inputs.detail_limit || '50000' }}
+
+      - name: 提交产物
+        run: |
+          set -euo pipefail
+          git config user.name "igdb-bot"
+          git config user.email "igdb-bot@users.noreply.github.com"
+          git add data
+          # amend 保持单 commit，避免每天几十 MB 产物把仓库撑大
+          if git diff --cached --quiet; then
+            echo "产物无变化，跳过提交"
+          else
+            git commit --amend --no-edit
+            git push --force origin main
+          fi
+
+      - name: 刷新 CDN 缓存
+        # jsDelivr 对 @main 的分支解析会缓存 12 小时，
+        # 不主动 purge 的话客户端会读到上一版数据
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            for i in $(seq 0 7); do echo "data/index/$i.json"; done
+            for i in $(seq 0 255); do echo "data/meta/$i.json"; done
+            for i in $(seq 0 63); do echo "data/detail/$i.json"; done
+            echo "data/dict.json"
+            echo "data/recommend.json"
+            echo "data/latest.json"
+          } | xargs -P 6 -I{} \
+            curl -s -o /dev/null -m 8 \
+            "https://purge.jsdelivr.net/gh/JeahWan/PRData@main/{}"
