@@ -12,8 +12,15 @@
  *   index/{0..7}.json   搜索索引，每条 [id, name, aliases, coverImageId]
  *   meta/{0..255}.json  基础元数据，按 id % 256 分片
  *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
+ *   collections.json    系列归属（系列名 + gameId → collectionId），
+ *                       客户端据此算「系列里还有哪些没玩过」
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
+ *
+ * 一次运行同时产出两套快照：
+ *   data/        全量（profile / release 包使用）
+ *   data-debug/  热门前 5 万款（debug 包使用，索引更小、解析更快）
+ * 调试集从同一份游戏列表截断，不会重复请求 IGDB。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -26,6 +33,7 @@
 
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
 const IGDB_BASE = 'https://api.igdb.com/v4';
@@ -35,6 +43,8 @@ const INDEX_SHARDS = 8;
 const META_SHARDS = 256;
 const DETAIL_SHARDS = 64;
 const DEFAULT_DETAIL_LIMIT = 50000;
+/** debug 快照保留的游戏数（按热度取前 N） */
+const DEFAULT_DEBUG_LIMIT = 50000;
 const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
 const MAX_RETRY = 4;
 
@@ -42,13 +52,26 @@ const MAX_RETRY = 4;
 const DESC_LIMIT = 1200;
 
 const args = process.argv.slice(2);
-function argValue(name, fallback) {
-  const index = args.indexOf(name);
-  return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
+
+/** 命令行参数 → 运行选项，[run] 也接受部分覆盖 */
+function parseOptions(argv = args) {
+  const value = (name, fallback) => {
+    const index = argv.indexOf(name);
+    return index >= 0 && argv[index + 1] ? argv[index + 1] : fallback;
+  };
+  const outDir = path.resolve(value('--out', '.igdb-out'));
+  return {
+    outDir,
+    detailLimit: Number(value('--detail-limit', DEFAULT_DETAIL_LIMIT)),
+    // 0 表示全量
+    gameLimit: Number(value('--game-limit', 0)),
+    // debug 快照热门前 N，0 表示不产出调试快照
+    debugLimit: Number(value('--debug-limit', DEFAULT_DEBUG_LIMIT)),
+    debugOutDir: path.resolve(value('--debug-out', `${outDir}-debug`)),
+  };
 }
 
-const outDir = path.resolve(argValue('--out', '.igdb-out'));
-const detailLimit = Number(argValue('--detail-limit', DEFAULT_DETAIL_LIMIT));
+const options = parseOptions();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -114,7 +137,8 @@ async function fetchGames(auth) {
       'total_rating,aggregated_rating,total_rating_count,hypes,',
       'involved_companies.company.name,involved_companies.developer,',
       'involved_companies.publisher,keywords.name,themes.name,',
-      'websites.url,websites.category,screenshots.image_id,collection.id;',
+      'websites.url,websites.category,screenshots.image_id,',
+      'collection.id,collection.name;',
       `where id > ${cursor} & cover != null & first_release_date != null`,
       '& version_parent = null;',
       'sort id asc;',
@@ -359,20 +383,30 @@ function buildRecommend(games) {
   return { sections };
 }
 
-async function main() {
-  const auth = await fetchToken();
-  log('token 获取成功');
+/** 系列归属：collectionId → 名称、gameId → collectionId */
+function buildCollections(games) {
+  const names = {};
+  const gamesToCollection = {};
+  for (const game of games) {
+    const collection = game.collection;
+    if (!collection || typeof collection.id !== 'number') continue;
+    if (collection.name) names[collection.id] = collection.name;
+    gamesToCollection[game.id] = collection.id;
+  }
+  return { names, games: gamesToCollection };
+}
 
-  log('拉取字典');
-  const [genres, platforms] = await Promise.all([
-    igdb(auth, 'genres', 'fields id,name;limit 500;'),
-    igdb(auth, 'platforms', 'fields id,name,abbreviation;limit 500;'),
-  ]);
+const hotScore = (game) =>
+  (game.total_rating_count ?? 0) + (game.hypes ?? 0);
 
-  log('拉取游戏列表');
-  const games = await fetchGames(auth);
-  log(`共 ${games.length} 款`);
+/** 按热度取前 N 款；0 或超出总量时返回全部 */
+function pickTopGames(games, limit) {
+  if (!limit || limit <= 0 || limit >= games.length) return games;
+  return [...games].sort((a, b) => hotScore(b) - hotScore(a)).slice(0, limit);
+}
 
+/** 把一份游戏列表写成一套完整快照 */
+async function writeDataset(dir, games, dict, detailLimit, version) {
   const indexShards = Array.from({ length: INDEX_SHARDS }, () => []);
   const metaShards = Array.from({ length: META_SHARDS }, () => ({}));
 
@@ -387,10 +421,7 @@ async function main() {
   // 详情只对热度最高的 N 款生成，控制产物体积
   const detailShards = Array.from({ length: DETAIL_SHARDS }, () => ({}));
   const detailTargets = [...games]
-    .sort(
-      (a, b) =>
-        (b.total_rating_count ?? 0) - (a.total_rating_count ?? 0),
-    )
+    .sort((a, b) => hotScore(b) - hotScore(a))
     .slice(0, detailLimit > 0 ? detailLimit : games.length);
   for (const game of detailTargets) {
     const detail = buildDetailEntry(game);
@@ -398,37 +429,72 @@ async function main() {
       detailShards[game.id % DETAIL_SHARDS][String(game.id)] = detail;
     }
   }
-  log(`详情覆盖 ${detailTargets.length} 款`);
 
-  await rm(outDir, { recursive: true, force: true });
-  await mkdir(path.join(outDir, 'index'), { recursive: true });
-  await mkdir(path.join(outDir, 'meta'), { recursive: true });
-  await mkdir(path.join(outDir, 'detail'), { recursive: true });
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(path.join(dir, 'index'), { recursive: true });
+  await mkdir(path.join(dir, 'meta'), { recursive: true });
+  await mkdir(path.join(dir, 'detail'), { recursive: true });
 
-  log('写索引分片');
+  log(`[${path.basename(dir)}] 写索引 / 元数据 / 详情分片`);
   for (let i = 0; i < INDEX_SHARDS; i++) {
     await writeFile(
-      path.join(outDir, 'index', `${i}.json`),
+      path.join(dir, 'index', `${i}.json`),
       JSON.stringify(indexShards[i]),
     );
   }
-
-  log('写元数据分片');
   for (let i = 0; i < META_SHARDS; i++) {
     await writeFile(
-      path.join(outDir, 'meta', `${i}.json`),
+      path.join(dir, 'meta', `${i}.json`),
       JSON.stringify(metaShards[i]),
     );
   }
-
-  log('写详情分片');
   for (let i = 0; i < DETAIL_SHARDS; i++) {
     await writeFile(
-      path.join(outDir, 'detail', `${i}.json`),
+      path.join(dir, 'detail', `${i}.json`),
       JSON.stringify(detailShards[i]),
     );
   }
 
+  await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
+
+  await writeFile(
+    path.join(dir, 'collections.json'),
+    JSON.stringify(buildCollections(games)),
+  );
+
+  await writeFile(
+    path.join(dir, 'recommend.json'),
+    JSON.stringify(buildRecommend(games)),
+  );
+
+  const latest = {
+    v: version,
+    source: 'igdb',
+    count: games.length,
+    indexShards: INDEX_SHARDS,
+    metaShards: META_SHARDS,
+    detailShards: DETAIL_SHARDS,
+    collections: true,
+  };
+  await writeFile(path.join(dir, 'latest.json'), JSON.stringify(latest));
+
+  log(
+    `[${path.basename(dir)}] ${games.length} 款，详情 ${detailTargets.length} 款`,
+  );
+}
+
+/** 拉数据并写出全量 / debug 两套快照 */
+async function run(overrides = {}) {
+  const opts = { ...options, ...overrides };
+
+  const auth = await fetchToken();
+  log('token 获取成功');
+
+  log('拉取字典');
+  const [genres, platforms] = await Promise.all([
+    igdb(auth, 'genres', 'fields id,name;limit 500;'),
+    igdb(auth, 'platforms', 'fields id,name,abbreviation;limit 500;'),
+  ]);
   const dict = {
     genres: Object.fromEntries(
       genres.map((item) => [item.id, GENRE_ZH[item.id] ?? item.name]),
@@ -437,30 +503,44 @@ async function main() {
       platforms.map((item) => [item.id, item.name]),
     ),
   };
-  await writeFile(path.join(outDir, 'dict.json'), JSON.stringify(dict));
 
-  log('生成推荐分类');
-  const recommend = buildRecommend(games);
-  await writeFile(
-    path.join(outDir, 'recommend.json'),
-    JSON.stringify(recommend),
-  );
+  log('拉取游戏列表');
+  const games = await fetchGames(auth);
+  log(`共 ${games.length} 款`);
 
   const version = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-  const latest = {
-    v: version,
-    source: 'igdb',
-    count: games.length,
-    indexShards: INDEX_SHARDS,
-    metaShards: META_SHARDS,
-    detailShards: DETAIL_SHARDS,
-  };
-  await writeFile(path.join(outDir, 'latest.json'), JSON.stringify(latest));
+  const mainGames = pickTopGames(games, opts.gameLimit);
+  await writeDataset(
+    opts.outDir,
+    mainGames,
+    dict,
+    opts.detailLimit,
+    version,
+  );
 
-  log(`完成：${games.length} 款，版本 ${version}`);
+  if (opts.debugLimit > 0) {
+    const debugGames = pickTopGames(games, opts.debugLimit);
+    await writeDataset(
+      opts.debugOutDir,
+      debugGames,
+      dict,
+      opts.detailLimit,
+      version,
+    );
+  }
+
+  log(`完成，版本 ${version}`);
 }
 
-main().catch((error) => {
-  console.error(`[igdb] 失败：${error?.message ?? error}`);
-  process.exit(1);
-});
+// 被 sync-debug.mjs import 时不自动执行
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  run().catch((error) => {
+    console.error(`[igdb] 失败：${error?.message ?? error}`);
+    process.exit(1);
+  });
+}
+
+export { run };
