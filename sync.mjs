@@ -153,8 +153,7 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       'first_release_date,game_type,status,parent_game,dlcs,remakes,remasters,',
       'genres.id,genres.name,platforms.id,',
       'game_modes.id,player_perspectives.id,',
-      // 列表型关联对象直接取完整对象：逐字段点号查询在本接口上会返回空
-      'multiplayer_modes,age_ratings,external_games,',
+      'multiplayer_modes.*,age_ratings.*,external_games.*,',
       'artworks.image_id,',
       'language_supports.language.name,',
       'total_rating,aggregated_rating,total_rating_count,hypes,',
@@ -439,7 +438,7 @@ function buildDetailEntry(game) {
     if (Object.keys(flags).length) detail.mp = flags;
   }
 
-  // uid 有时是数字（Steam appid），统一转字符串，否则会整条被过滤掉
+  // uid 有时是数字（Steam appid），统一转字符串
   const externals = [];
   for (const item of game.external_games ?? []) {
     if (typeof item?.category !== 'number') continue;
@@ -913,6 +912,22 @@ async function run(overrides = {}) {
     version,
     auth,
   );
+
+  // 临时探针：验证 age_ratings / external_games 在 games 端点下的返回格式
+  try {
+    const probe = await igdb(
+      auth,
+      'games',
+      'fields id,name,age_ratings.*,external_games.*,multiplayer_modes.*; where id = (1877,119133);',
+    );
+    await mkdir(opts.outDir, { recursive: true });
+    await writeFile(
+      path.join(opts.outDir, '_probe.json'),
+      JSON.stringify(probe),
+    );
+  } catch (error) {
+    log(`字段探针失败：${error?.message ?? error}`);
+  }
 
   log(`完成，版本 ${version}`);
 }
