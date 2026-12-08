@@ -150,7 +150,18 @@ async function fetchGames(auth, limit = 0, resumed = []) {
     // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
     const body = [
       'fields id,name,summary,alternative_names.name,cover.image_id,',
-      'first_release_date,game_type,genres.id,genres.name,platforms.id,',
+      'first_release_date,game_type,status,parent_game,dlcs,remakes,remasters,',
+      'genres.id,genres.name,platforms.id,',
+      'game_modes.id,player_perspectives.id,',
+      'multiplayer_modes.onlinecoop,multiplayer_modes.onlinecoopmax,',
+      'multiplayer_modes.onlinemax,multiplayer_modes.offlinecoop,',
+      'multiplayer_modes.offlinecoopmax,multiplayer_modes.offlinemax,',
+      'multiplayer_modes.lancoop,multiplayer_modes.splitscreen,',
+      'age_ratings.organization,age_ratings.category,age_ratings.rating,',
+      'artworks.image_id,',
+      'external_games.category,external_games.uid,external_games.name,',
+      'external_games.url,',
+      'language_supports.language.name,',
       'total_rating,aggregated_rating,total_rating_count,hypes,',
       'involved_companies.company.name,involved_companies.developer,',
       'involved_companies.publisher,keywords.name,themes.name,',
@@ -253,6 +264,58 @@ const GAME_TYPE_ZH = {
   14: '更新',
 };
 
+/**
+ * 四种关联枚举的中文名。客户端展示用，写入 dict.json。
+ */
+const GAME_MODE_ZH = {
+  1: '单人',
+  2: '多人',
+  3: '合作',
+  4: '分屏',
+  5: 'MMO',
+};
+
+const PERSPECTIVE_ZH = {
+  1: '第一人称',
+  2: '第三人称',
+  3: '俯视 / 等距',
+  4: '横版',
+  5: '文字',
+  6: '听觉',
+  7: 'VR',
+};
+
+/** 分级机构与等级（只取 ESRB / PEGI，其余一个游戏一般也只引用这两个） */
+const AGE_ORG = {
+  1: 'ESRB',
+  2: 'PEGI',
+};
+
+const ESRB_ZH = {
+  1: 'EC',
+  2: 'E',
+  3: 'E10+',
+  4: 'T',
+  5: 'M',
+  6: 'AO',
+  7: 'RP',
+};
+
+const PEGI_ZH = {
+  1: '3+',
+  2: '7+',
+  3: '12+',
+  4: '16+',
+  5: '18+',
+};
+
+/** 语言支持里 name 含 Chinese 即视为有中文 */
+function hasChineseSupport(game) {
+  return (game.language_supports ?? []).some((item) =>
+    /chinese/i.test(item?.language?.name ?? ''),
+  );
+}
+
 /** 索引条目：[id, name, aliases, coverImageId, gameType?]，gameType 只有非本体才写在末尾 */
 function buildIndexEntry(game) {
   const aliases = uniqueStrings(
@@ -279,6 +342,18 @@ function buildMetaEntry(game) {
   );
   if (developers.length) meta.d = developers;
   if (game.collection?.id) meta.col = game.collection.id;
+
+  // 发行状态：0 已发售、1 Alpha、2 Beta、3 抢先体验、4 停运、5 取消、6 传闻、7 下架
+  if (typeof game.status === 'number' && game.status > 0) {
+    meta.st = game.status;
+  }
+  // DLC / 重制 / 复刻都是 game 反向关联的 id 数组，截断控制体积
+  if (typeof game.parent_game === 'number') meta.par = game.parent_game;
+  if (game.dlcs?.length) meta.dlc = game.dlcs.slice(0, 10);
+  if (game.remakes?.length) meta.rem = game.remakes.slice(0, 5);
+  if (game.remasters?.length) meta.rmk = game.remasters.slice(0, 5);
+  // 只要判断有无中文，存 1 即可
+  if (hasChineseSupport(game)) meta.zh = 1;
   return meta;
 }
 
@@ -319,6 +394,63 @@ function buildDetailEntry(game) {
 
   const shot = (game.screenshots ?? [])[0]?.image_id;
   if (shot) detail.bg = shot;
+
+  const modes = (game.game_modes ?? [])
+    .map((item) => item?.id)
+    .filter((id) => Number.isInteger(id));
+  if (modes.length) detail.gm = modes;
+
+  const perspectives = (game.player_perspectives ?? [])
+    .map((item) => item?.id)
+    .filter((id) => Number.isInteger(id));
+  if (perspectives.length) detail.pp = perspectives;
+
+  const ages = [];
+  for (const item of game.age_ratings ?? []) {
+    const org = AGE_ORG[item?.organization];
+    if (!org) continue;
+    const level =
+      item.organization === 1
+        ? ESRB_ZH[item.rating]
+        : PEGI_ZH[item.rating];
+    if (level) ages.push(`${org} ${level}`);
+  }
+  if (ages.length) detail.age = uniqueStrings(ages, 4);
+
+  const artworks = uniqueStrings(
+    (game.artworks ?? []).map((item) => item?.image_id),
+    3,
+  );
+  if (artworks.length) detail.art = artworks;
+
+  // multiplayer_modes 通常只有一条，只留有用的布尔 / 人数
+  const mp = (game.multiplayer_modes ?? [])[0];
+  if (mp) {
+    const flags = {};
+    for (const key of [
+      'onlinecoop',
+      'onlinecoopmax',
+      'onlinemax',
+      'offlinecoop',
+      'offlinecoopmax',
+      'offlinemax',
+      'lancoop',
+      'splitscreen',
+    ]) {
+      const value = mp[key];
+      if (typeof value === 'boolean' && value) flags[key] = true;
+      else if (typeof value === 'number' && value > 0) flags[key] = value;
+    }
+    if (Object.keys(flags).length) detail.mp = flags;
+  }
+
+  const externals = (game.external_games ?? [])
+    .map((item) => [item?.category, item?.uid, item?.name, item?.url])
+    .filter(
+      (item) => typeof item[0] === 'number' && typeof item[1] === 'string',
+    )
+    .slice(0, 6);
+  if (externals.length) detail.ext = externals;
 
   return detail;
 }
@@ -498,6 +630,93 @@ function isCurrentGenGame(game) {
   return new Date(timestamp * 1000).getUTCFullYear() >= PC_MIN_YEAR;
 }
 
+/**
+ * 批量拉详情池引用的独立端点数据：
+ * - release_dates：分平台首发日期，每款游戏只留每个平台最早一条
+ * - game_localizations：中文名（IGDB 用独立的本地化表，比 alternative_names 全）
+ *
+ * 两个端点都按 `game` 批量查询，200 款一批、id 游标翻页。
+ * 返回 Map<gameId, {rd?, loc?}>，由 writeDataset 合并进 detail 分片。
+ */
+async function fetchGameExtras(auth, gameIds) {
+  const result = new Map();
+  if (gameIds.length === 0) return result;
+
+  const entryOf = (gameId) => {
+    let entry = result.get(gameId);
+    if (!entry) result.set(gameId, (entry = {}));
+    return entry;
+  };
+
+  const CHUNK = 200;
+  const collect = async (endpoint, fields, onRow) => {
+    for (let i = 0; i < gameIds.length; i += CHUNK) {
+      const ids = gameIds.slice(i, i + CHUNK).join(',');
+      let cursor = 0;
+      for (;;) {
+        const body = [
+          `fields ${fields};`,
+          `where game = (${ids}) & id > ${cursor};`,
+          'sort id asc;',
+          `limit ${PAGE_SIZE};`,
+        ].join('');
+        const page = await igdb(auth, endpoint, body);
+        if (!Array.isArray(page) || page.length === 0) break;
+        for (const row of page) onRow(row);
+        cursor = page[page.length - 1].id;
+        if (page.length < PAGE_SIZE) break;
+        await sleep(REQUEST_GAP_MS);
+      }
+      if (i % (CHUNK * 20) === 0) {
+        log(
+          `${endpoint} 已处理 ${Math.min(i + CHUNK, gameIds.length)}/${gameIds.length} 款`,
+        );
+      }
+      await sleep(REQUEST_GAP_MS);
+    }
+  };
+
+  // 分平台首发日期：gameId → (platformId → 最早时间戳)
+  const dates = new Map();
+  await collect('release_dates', 'game,platform,date,region', (row) => {
+    if (
+      !Number.isInteger(row?.game) ||
+      !Number.isInteger(row?.platform) ||
+      !Number.isInteger(row?.date)
+    ) {
+      return;
+    }
+    let perGame = dates.get(row.game);
+    if (!perGame) dates.set(row.game, (perGame = new Map()));
+    const current = perGame.get(row.platform);
+    if (current == null || row.date < current) {
+      perGame.set(row.platform, row.date);
+    }
+  });
+
+  // 中文名：只收含 CJK 的本地化名称，每款最多 3 个
+  const names = new Map();
+  await collect('game_localizations', 'game,region,name', (row) => {
+    if (!Number.isInteger(row?.game)) return;
+    const name = row?.name;
+    if (typeof name !== 'string' || !CJK_RE.test(name)) return;
+    let perGame = names.get(row.game);
+    if (!perGame) names.set(row.game, (perGame = []));
+    if (!perGame.includes(name)) perGame.push(name);
+  });
+
+  for (const [gameId, perGame] of dates) {
+    entryOf(gameId).rd = [...perGame.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, 12);
+  }
+  for (const [gameId, perGame] of names) {
+    entryOf(gameId).loc = perGame.slice(0, 3);
+  }
+
+  return result;
+}
+
 /** 系列归属：collectionId → 名称、gameId → collectionId */
 function buildCollections(games, collections) {
   const names = {};
@@ -537,6 +756,7 @@ async function writeDataset(
   collections,
   detailLimit,
   version,
+  auth,
 ) {
   // 只保留本世代游戏（本世代主机，或 2013 年起的 PC 游戏）。
   // 索引 / 元数据 / 详情 / 系列 / 推荐都基于过滤后的集合，
@@ -563,8 +783,18 @@ async function writeDataset(
   const detailTargets = [...games]
     .sort((a, b) => hotScore(b) - hotScore(a))
     .slice(0, detailLimit > 0 ? detailLimit : games.length);
+
+  // 分平台发售日与本地化中文名要单独请求，只对详情池拉
+  log(`拉取详情池的 release_dates / game_localizations（${detailTargets.length} 款）`);
+  const extras = await fetchGameExtras(
+    auth,
+    detailTargets.map((game) => game.id),
+  );
+
   for (const game of detailTargets) {
     const detail = buildDetailEntry(game);
+    const extra = extras.get(game.id);
+    if (extra) Object.assign(detail, extra);
     if (Object.keys(detail).length > 0) {
       detailShards[game.id % DETAIL_SHARDS][String(game.id)] = detail;
     }
@@ -644,6 +874,8 @@ async function run(overrides = {}) {
       platforms.map((item) => [item.id, item.name]),
     ),
     gameTypes: GAME_TYPE_ZH,
+    gameModes: GAME_MODE_ZH,
+    playerPerspectives: PERSPECTIVE_ZH,
   };
 
   log('拉取游戏列表');
@@ -677,6 +909,7 @@ async function run(overrides = {}) {
     collections,
     opts.detailLimit,
     version,
+    auth,
   );
 
   log(`完成，版本 ${version}`);
