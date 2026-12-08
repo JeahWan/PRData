@@ -383,15 +383,53 @@ function buildRecommend(games) {
   return { sections };
 }
 
+/**
+ * 拉全部系列。games 接口上的 collection 字段不可靠（经常只给 id / 不展开），
+ * 系列名和成员以 /collections 为准，20 多页、几十次请求。
+ */
+async function fetchCollections(auth) {
+  const collections = [];
+  let cursor = 0;
+  for (;;) {
+    const body = [
+      'fields id,name,games;',
+      `where id > ${cursor};`,
+      'sort id asc;',
+      `limit ${PAGE_SIZE};`,
+    ].join('');
+    const page = await igdb(auth, 'collections', body);
+    if (!Array.isArray(page) || page.length === 0) break;
+    collections.push(...page);
+    cursor = page[page.length - 1].id;
+    if (page.length < PAGE_SIZE) break;
+    await sleep(REQUEST_GAP_MS);
+  }
+  return collections;
+}
+
 /** 系列归属：collectionId → 名称、gameId → collectionId */
-function buildCollections(games) {
+function buildCollections(games, collections) {
   const names = {};
   const gamesToCollection = {};
+  const gameIds = new Set(games.map((game) => game.id));
+
+  for (const collection of collections) {
+    if (typeof collection?.id !== 'number') continue;
+    if (collection.name) names[collection.id] = collection.name;
+    for (const gameId of collection.games ?? []) {
+      // 只保留快照里存在的游戏，客户端索引里查不到的直接丢弃
+      if (gameIds.has(gameId)) gamesToCollection[gameId] = collection.id;
+    }
+  }
+
+  // games 上如果带了 collection（对象或数字）就补一下，兼容不同响应格式
   for (const game of games) {
     const collection = game.collection;
-    if (!collection || typeof collection.id !== 'number') continue;
-    if (collection.name) names[collection.id] = collection.name;
-    gamesToCollection[game.id] = collection.id;
+    const id =
+      typeof collection === 'object' ? collection?.id : collection;
+    if (typeof id === 'number' && !(game.id in gamesToCollection)) {
+      gamesToCollection[game.id] = id;
+    }
   }
   return { names, games: gamesToCollection };
 }
@@ -406,7 +444,14 @@ function pickTopGames(games, limit) {
 }
 
 /** 把一份游戏列表写成一套完整快照 */
-async function writeDataset(dir, games, dict, detailLimit, version) {
+async function writeDataset(
+  dir,
+  games,
+  dict,
+  collections,
+  detailLimit,
+  version,
+) {
   const indexShards = Array.from({ length: INDEX_SHARDS }, () => []);
   const metaShards = Array.from({ length: META_SHARDS }, () => ({}));
 
@@ -457,9 +502,10 @@ async function writeDataset(dir, games, dict, detailLimit, version) {
 
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
+  const collectionsJson = buildCollections(games, collections);
   await writeFile(
     path.join(dir, 'collections.json'),
-    JSON.stringify(buildCollections(games)),
+    JSON.stringify(collectionsJson),
   );
 
   await writeFile(
@@ -508,12 +554,17 @@ async function run(overrides = {}) {
   const games = await fetchGames(auth);
   log(`共 ${games.length} 款`);
 
+  log('拉取系列');
+  const collections = await fetchCollections(auth);
+  log(`共 ${collections.length} 个系列`);
+
   const version = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
   const mainGames = pickTopGames(games, opts.gameLimit);
   await writeDataset(
     opts.outDir,
     mainGames,
     dict,
+    collections,
     opts.detailLimit,
     version,
   );
@@ -524,6 +575,7 @@ async function run(overrides = {}) {
       opts.debugOutDir,
       debugGames,
       dict,
+      collections,
       opts.detailLimit,
       version,
     );
