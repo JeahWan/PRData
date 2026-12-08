@@ -15,8 +15,6 @@
  *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
  *   collections.json    系列归属（系列名 + gameId → collectionId），
  *                       客户端据此算「系列里还有哪些没玩过」
- *   ps_concept.json     PSN conceptId → IGDB gameId（来自 external_games
- *                       source 36 的 uid），客户端用它精确关联 PS 游戏
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
@@ -57,9 +55,6 @@ const MAX_RETRY = 4;
 
 /** 详情简介截断长度，控制产物体积 */
 const DESC_LIMIT = 1200;
-
-/** IGDB external_game_source：36 = PlayStation Store，uid 即 PSN conceptId */
-const PS_STORE_SOURCE = 36;
 
 const args = process.argv.slice(2);
 
@@ -472,25 +467,6 @@ function buildDetailEntry(game) {
   return detail;
 }
 
-/**
- * PS conceptId → IGDB 游戏 id。
- *
- * IGDB external_games 里 source 36（PlayStation Store）的 uid 就是 PSN 的
- * conceptId，客户端用它把本地 PS 游戏精确对应到 IGDB 条目，不依赖标题。
- */
-function buildPsConceptMap(games) {
-  const result = {};
-  for (const game of games) {
-    for (const item of game.external_games ?? []) {
-      if (item?.external_game_source !== PS_STORE_SOURCE) continue;
-      if (item.uid == null) continue;
-      const uid = String(item.uid).trim();
-      if (uid) result[uid] = game.id;
-    }
-  }
-  return result;
-}
-
 /** 推荐分类：热门 / 新作 / 高分 / 类型 */
 function buildRecommend(games) {
   const now = Math.floor(Date.now() / 1000);
@@ -874,12 +850,6 @@ async function writeDataset(
     JSON.stringify(buildRecommend(games)),
   );
 
-  const psConcepts = buildPsConceptMap(games);
-  await writeFile(
-    path.join(dir, 'ps_concept.json'),
-    JSON.stringify(psConcepts),
-  );
-
   const latest = {
     v: version,
     source: 'igdb',
@@ -888,7 +858,6 @@ async function writeDataset(
     metaShards: META_SHARDS,
     detailShards: DETAIL_SHARDS,
     collections: true,
-    psConcept: true,
   };
   await writeFile(path.join(dir, 'latest.json'), JSON.stringify(latest));
 
