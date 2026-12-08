@@ -424,13 +424,13 @@ async function fetchCollections(auth) {
 /**
  * 当前世代之前的主机 / 掌机平台 id（IGDB 固定值）。
  * 与客户端系列补完的剔除规则一致：一款游戏只有这些平台的版本时，
- * 视为 PS4 / Xbox 360 / Switch 之前的旧作。Xbox 360 保留。
+ * 视为 PS4 / Xbox One / Switch 之前的旧作（含 Xbox 360）。
  */
 const LEGACY_PLATFORM_IDS = new Set([
   // PlayStation 1 / 2 / 3、PSP、PS Vita
   7, 8, 9, 38, 46,
-  // 初代 Xbox
-  11,
+  // Xbox、Xbox 360
+  11, 12,
   // 任天堂 Switch 之前的历代主机 / 掌机
   4, 5, 18, 19, 20, 21, 22, 24, 33, 37, 41, 137, 159, 378,
   // Sega 等老平台
