@@ -69,6 +69,7 @@ jobs:
             echo "data/dict.json"
             echo "data/recommend.json"
             echo "data/collections.json"
+            echo "data/ps_concept.json"
             echo "data/latest.json"
           } | xargs -P 6 -I{} \
             curl -s -o /dev/null -m 8 \
@@ -104,6 +105,7 @@ jobs:
             echo "data/dict.json"
             echo "data/recommend.json"
             echo "data/collections.json"
+            echo "data/ps_concept.json"
             echo "data/latest.json"
           } | xargs -P 6 -I{} \
             curl -s -o /dev/null -m 8 \
