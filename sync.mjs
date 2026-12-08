@@ -280,30 +280,49 @@ const PERSPECTIVE_ZH = {
 };
 
 /**
- * 分级机构与等级。IGDB 新数据用 organization，老数据只有 category，
- * 两者枚举值相同，都按同一张表映射。
+ * IGDB 的 age_ratings 返回的是全局 `rating_category` 枚举（不是按机构从 1 开始），
+ * 每个值已经对应具体机构的具体等级，直接映射成展示文本。
  */
-const AGE_RATING_ZH = {
-  1: {
-    name: 'ESRB',
-    levels: { 1: 'EC', 2: 'E', 3: 'E10+', 4: 'T', 5: 'M', 6: 'AO', 7: 'RP' },
-  },
-  2: {
-    name: 'PEGI',
-    levels: { 1: '3+', 2: '7+', 3: '12+', 4: '16+', 5: '18+' },
-  },
-  3: {
-    name: 'CERO',
-    levels: { 1: 'A', 2: 'B', 3: 'C', 4: 'D', 5: 'Z' },
-  },
-  4: {
-    name: 'USK',
-    levels: { 1: '0', 2: '6', 3: '12', 4: '16', 5: '18' },
-  },
-  7: {
-    name: 'ACB',
-    levels: { 1: 'G', 2: 'PG', 3: 'M', 4: 'MA15+', 5: 'R18+', 6: 'RC' },
-  },
+const RATING_CATEGORY_ZH = {
+  1: 'ESRB EC',
+  2: 'ESRB E',
+  3: 'ESRB E10+',
+  4: 'ESRB T',
+  5: 'ESRB M',
+  6: 'ESRB AO',
+  7: 'ESRB RP',
+  8: 'PEGI 3+',
+  9: 'PEGI 7+',
+  10: 'PEGI 12+',
+  11: 'PEGI 16+',
+  12: 'PEGI 18+',
+  13: 'CERO A',
+  14: 'CERO B',
+  15: 'CERO C',
+  16: 'CERO D',
+  17: 'CERO Z',
+  18: 'USK 0',
+  19: 'USK 6',
+  20: 'USK 12',
+  21: 'USK 16',
+  22: 'USK 18',
+  23: 'GRAC 全年龄',
+  24: 'GRAC 12+',
+  25: 'GRAC 15+',
+  26: 'GRAC 18+',
+  27: 'GRAC 限制级',
+  28: 'CLASS_IND L',
+  29: 'CLASS_IND 10+',
+  30: 'CLASS_IND 12+',
+  31: 'CLASS_IND 14+',
+  32: 'CLASS_IND 16+',
+  33: 'CLASS_IND 18+',
+  34: 'ACB G',
+  35: 'ACB PG',
+  36: 'ACB M',
+  37: 'ACB MA15+',
+  38: 'ACB R18+',
+  39: 'ACB RC',
 };
 
 /** 语言支持里 name 含 Chinese 即视为有中文 */
@@ -404,10 +423,8 @@ function buildDetailEntry(game) {
 
   const ages = [];
   for (const item of game.age_ratings ?? []) {
-    const org = AGE_RATING_ZH[item?.organization ?? item?.category];
-    if (!org) continue;
-    const level = org.levels[item.rating];
-    if (level) ages.push(`${org.name} ${level}`);
+    const label = RATING_CATEGORY_ZH[item?.rating_category];
+    if (label) ages.push(label);
   }
   if (ages.length) detail.age = uniqueStrings(ages, 4);
 
@@ -438,17 +455,13 @@ function buildDetailEntry(game) {
     if (Object.keys(flags).length) detail.mp = flags;
   }
 
-  // uid 有时是数字（Steam appid），统一转字符串
+  // 外部商店：来源字段是 external_game_source，uid 有时是数字（Steam appid）
   const externals = [];
   for (const item of game.external_games ?? []) {
-    if (typeof item?.category !== 'number') continue;
+    const source = item?.external_game_source;
+    if (typeof source !== 'number') continue;
     if (item.uid == null) continue;
-    externals.push([
-      item.category,
-      String(item.uid),
-      item.name ?? null,
-      item.url ?? null,
-    ]);
+    externals.push([source, String(item.uid), item.url ?? null]);
     if (externals.length >= 6) break;
   }
   if (externals.length) detail.ext = externals;
@@ -912,22 +925,6 @@ async function run(overrides = {}) {
     version,
     auth,
   );
-
-  // 临时探针：验证 age_ratings / external_games 在 games 端点下的返回格式
-  try {
-    const probe = await igdb(
-      auth,
-      'games',
-      'fields id,name,age_ratings.*,external_games.*,multiplayer_modes.*; where id = (1877,119133);',
-    );
-    await mkdir(opts.outDir, { recursive: true });
-    await writeFile(
-      path.join(opts.outDir, '_probe.json'),
-      JSON.stringify(probe),
-    );
-  } catch (error) {
-    log(`字段探针失败：${error?.message ?? error}`);
-  }
 
   log(`完成，版本 ${version}`);
 }
