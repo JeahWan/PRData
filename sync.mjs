@@ -17,6 +17,9 @@
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
+ * 快照只包含本世代游戏：有 PS4 / PS5 / Xbox One / Xbox Series /
+ * Switch / Switch 2 平台，或者有 PC 版且首发不早于 2013 年。
+ *
  * 流水线分两段跑（兼顾快速可用与数据完整）：
  *   1. `--game-limit 50000 --dump .sync-games.json`：拉最新 5 万条，
  *      写快照、提交并刷新 CDN，客户端几分钟内可用；
@@ -422,23 +425,23 @@ async function fetchCollections(auth) {
 }
 
 /**
- * 当前世代之前的主机 / 掌机平台 id（IGDB 固定值）。
- * 与客户端系列补完的剔除规则一致：一款游戏只有这些平台的版本时，
- * 视为 PS4 / Xbox One / Switch 之前的旧作（含 Xbox 360）。
+ * 本世代主机平台 id（IGDB 固定值）：PS4 / PS5 / Xbox One /
+ * Xbox Series / Switch / Switch 2。数据快照只保留本世代游戏。
  */
-const LEGACY_PLATFORM_IDS = new Set([
-  // PlayStation 1 / 2 / 3、PSP、PS Vita
-  7, 8, 9, 38, 46,
-  // Xbox、Xbox 360
-  11, 12,
-  // 任天堂 Switch 之前的历代主机 / 掌机
-  4, 5, 18, 19, 20, 21, 22, 24, 33, 37, 41, 137, 159, 378,
-  // Sega 等老平台
-  23, 29, 30, 32, 35, 64, 84, 86,
-  // Atari / 其他
-  15, 16, 25, 26, 27, 50, 51, 52, 57, 59, 60, 62, 63, 65, 66, 77, 79,
-  80, 120,
+const CURRENT_CONSOLE_PLATFORM_IDS = new Set([
+  48, // PlayStation 4
+  167, // PlayStation 5
+  49, // Xbox One
+  169, // Xbox Series X|S
+  130, // Nintendo Switch
+  508, // Nintendo Switch 2
 ]);
+
+/** PC（Microsoft Windows）平台 id，按「Steam 在架」的近似口径 */
+const PC_PLATFORM_ID = 6;
+
+/** PC 游戏保留的最低首发年份（与 PS4 / Xbox One 世代对齐） */
+const PC_MIN_YEAR = 2013;
 
 /** 游戏平台 id 列表（兼容 platforms 里是对象或数字） */
 function platformIdsOf(game) {
@@ -447,7 +450,23 @@ function platformIdsOf(game) {
     .filter((id) => Number.isInteger(id));
 }
 
-/** 系列归属：collectionId → 名称、gameId → collectionId、旧平台独占游戏 id */
+/**
+ * 是否本世代游戏：有本世代主机平台，或者有 PC 版且首发不早于 2013 年。
+ * 只上旧主机 / 旧掌机、以及 2013 年前的纯 PC 老作都不进快照，
+ * 客户端系列补完就不再需要按平台单独剔除。
+ */
+function isCurrentGenGame(game) {
+  const platforms = platformIdsOf(game);
+  if (platforms.some((id) => CURRENT_CONSOLE_PLATFORM_IDS.has(id))) {
+    return true;
+  }
+  if (!platforms.includes(PC_PLATFORM_ID)) return false;
+  const timestamp = game.first_release_date;
+  if (typeof timestamp !== 'number' || timestamp <= 0) return false;
+  return new Date(timestamp * 1000).getUTCFullYear() >= PC_MIN_YEAR;
+}
+
+/** 系列归属：collectionId → 名称、gameId → collectionId */
 function buildCollections(games, collections) {
   const names = {};
   const gamesToCollection = {};
@@ -472,19 +491,7 @@ function buildCollections(games, collections) {
     }
   }
 
-  // 预计算「只有上世代之前平台」的系列成员，客户端据此剔除旧作，
-  // 不用临时拉 meta 分片判断平台。只保留真正属于系列的游戏，控制体积。
-  const legacy = [];
-  for (const game of games) {
-    if (gamesToCollection[game.id] == null) continue;
-    const platforms = platformIdsOf(game);
-    if (platforms.length === 0) continue;
-    if (platforms.every((id) => LEGACY_PLATFORM_IDS.has(id))) {
-      legacy.push(game.id);
-    }
-  }
-
-  return { names, games: gamesToCollection, legacy };
+  return { names, games: gamesToCollection };
 }
 
 const hotScore = (game) =>
@@ -499,6 +506,15 @@ async function writeDataset(
   detailLimit,
   version,
 ) {
+  // 只保留本世代游戏（本世代主机，或 2013 年起的 PC 游戏）。
+  // 索引 / 元数据 / 详情 / 系列 / 推荐都基于过滤后的集合，
+  // 客户端不再需要按平台或世代做额外剔除。
+  const totalGames = games.length;
+  games = games.filter(isCurrentGenGame);
+  log(
+    `[${path.basename(dir)}] 本世代过滤：${totalGames} → ${games.length} 款`,
+  );
+
   const indexShards = Array.from({ length: INDEX_SHARDS }, () => []);
   const metaShards = Array.from({ length: META_SHARDS }, () => ({}));
 
