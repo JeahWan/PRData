@@ -9,7 +9,8 @@
  *
  * 产物（客户端只读这些静态文件，不直连 IGDB）：
  *   latest.json         版本信息，客户端先拉它判断是否需要更新
- *   index/{0..7}.json   搜索索引，每条 [id, name, aliases, coverImageId]
+ *   index/{0..7}.json   搜索索引，每条 [id, name, aliases, coverImageId, gameType?]
+ *                       gameType 只在非本体（DLC / 重制 / 移植等）时追加
  *   meta/{0..255}.json  基础元数据，按 id % 256 分片
  *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
  *   collections.json    系列归属（系列名 + gameId → collectionId），
@@ -149,7 +150,7 @@ async function fetchGames(auth, limit = 0, resumed = []) {
     // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
     const body = [
       'fields id,name,summary,alternative_names.name,cover.image_id,',
-      'first_release_date,genres.id,genres.name,platforms.id,',
+      'first_release_date,game_type,genres.id,genres.name,platforms.id,',
       'total_rating,aggregated_rating,total_rating_count,hypes,',
       'involved_companies.company.name,involved_companies.developer,',
       'involved_companies.publisher,keywords.name,themes.name,',
@@ -230,12 +231,38 @@ function uniqueStrings(values, limit) {
   return result;
 }
 
+/**
+ * IGDB 游戏类型（game_type）：0 = 本体，1-14 是 DLC / 扩展 / 重制等衍生条目。
+ * 快照不过滤，客户端自己决定是否展示标签或剔除。
+ */
+const GAME_TYPE_ZH = {
+  0: '本体',
+  1: 'DLC',
+  2: '扩展包',
+  3: '捆绑包',
+  4: '独立扩展',
+  5: 'MOD',
+  6: '章节',
+  7: '季票',
+  8: '重制版',
+  9: '复刻版',
+  10: '扩展版',
+  11: '移植版',
+  12: '分支作品',
+  13: '合集',
+  14: '更新',
+};
+
+/** 索引条目：[id, name, aliases, coverImageId, gameType?]，gameType 只有非本体才写在末尾 */
 function buildIndexEntry(game) {
   const aliases = uniqueStrings(
     (game.alternative_names ?? []).map((item) => item?.name),
     6,
   ).filter((name) => name !== game.name);
-  return [game.id, game.name, aliases, game.cover?.image_id ?? null];
+  const entry = [game.id, game.name, aliases, game.cover?.image_id ?? null];
+  const type = game.game_type;
+  if (typeof type === 'number' && type > 0) entry.push(type);
+  return entry;
 }
 
 function buildMetaEntry(game) {
@@ -310,7 +337,7 @@ function buildRecommend(games) {
         6,
       ),
     );
-    return [
+    const entry = [
       game.id,
       game.name,
       game.cover?.image_id ?? null,
@@ -318,6 +345,11 @@ function buildRecommend(games) {
       meta.s ?? null,
       zhName,
     ];
+    // 非本体才追加类型，保持产物体积
+    if (typeof game.game_type === 'number' && game.game_type > 0) {
+      entry.push(game.game_type);
+    }
+    return entry;
   };
 
   const byPopularity = [...games].sort(
@@ -611,6 +643,7 @@ async function run(overrides = {}) {
     platforms: Object.fromEntries(
       platforms.map((item) => [item.id, item.name]),
     ),
+    gameTypes: GAME_TYPE_ZH,
   };
 
   log('拉取游戏列表');
