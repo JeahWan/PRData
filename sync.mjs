@@ -17,8 +17,10 @@
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
- * 调试期暂时只拉取最新 2 万条游戏（`--game-limit 20000`），请求数和
- * 产物都小很多；恢复全量时把 gameLimit 改成 0 或传 `--game-limit 0`。
+ * 流水线分两段跑（兼顾快速测试与数据完整）：
+ *   1. `--game-limit 50000`：只拉最新 5 万条，先提交一版，客户端几分钟内可用；
+ *   2. 不传参数：拉全量，覆盖上一版产物。
+ * 快速段（limit > 0）只收有系列归属的游戏，方便直接验证系列补完。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -41,11 +43,8 @@ const META_SHARDS = 256;
 const DETAIL_SHARDS = 64;
 const DEFAULT_DETAIL_LIMIT = 50000;
 
-/**
- * 调试期只拉取最新 20000 条游戏（id 降序），请求数从 500+ 降到 40 次，
- * 产物和客户端索引都小很多。恢复全量时改成 0（或传 `--game-limit 0`）。
- */
-const DEFAULT_GAME_LIMIT = 20000;
+/** 默认全量；快速测试时传 `--game-limit 50000` */
+const DEFAULT_GAME_LIMIT = 0;
 const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
 const MAX_RETRY = 4;
 
