@@ -17,10 +17,11 @@
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
- * 流水线分两段跑（兼顾快速测试与数据完整）：
- *   1. `--game-limit 50000`：只拉最新 5 万条，先提交一版，客户端几分钟内可用；
- *   2. 不传参数：拉全量，覆盖上一版产物。
- * 快速段（limit > 0）只收有系列归属的游戏，方便直接验证系列补完。
+ * 流水线分两段跑（兼顾快速可用与数据完整）：
+ *   1. `--game-limit 50000 --dump .sync-games.json`：拉最新 5 万条，
+ *      写快照、提交并刷新 CDN，客户端几分钟内可用；
+ *   2. `--resume .sync-games.json`：从游标继续拉剩余，写完整快照，
+ *      再次提交并刷新 CDN。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -31,7 +32,7 @@
  * - 输出按 id 取模分片，单文件控制在几 MB，避免 jsDelivr 单文件体积限制。
  */
 
-import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
@@ -63,8 +64,12 @@ function parseOptions(argv = args) {
   return {
     outDir,
     detailLimit: Number(value('--detail-limit', DEFAULT_DETAIL_LIMIT)),
-    // 0 表示全量；默认 2 万是临时调试设置
+    // 0 表示全量
     gameLimit: Number(value('--game-limit', DEFAULT_GAME_LIMIT)),
+    // 已拉取的原始游戏数据，第二段从这里继续
+    resumeFile: value('--resume', ''),
+    // 本次拉取的数据落盘，供下一段续传
+    dumpFile: value('--dump', ''),
   };
 }
 
@@ -125,16 +130,17 @@ async function igdb({ token, clientId }, endpoint, body) {
 /**
  * 拉取游戏（按 id 游标翻页）。一次请求即带出详情字段。
  *
- * [limit] 为 0 时拉全量；调试期传 20000，只拉最新 2 万条，
- * 请求数从 500+ 降到 40 次。按 id 降序：新游戏优先。
+ * [limit] 为 0 时拉全量；快速段传 50000，只拉最新 5 万条，
+ * 请求数降到 100 次。按 id 降序：新游戏优先。
  *
- * 调试集额外只收「有系列归属」的游戏，否则最新 2 万条里属于
- * collection 的很少，系列补完会算不出东西；全量模式不加这个条件。
+ * [resumed] 是上一段已拉取的原始游戏数据，从最后一条 id 继续往下拉，
+ * 不重复请求已经拿到的部分。
  */
-async function fetchGames(auth, limit = 0) {
-  const games = [];
-  let cursor = 0x7fffffff;
+async function fetchGames(auth, limit = 0, resumed = []) {
+  const games = [...resumed];
+  let cursor = games.length ? games[games.length - 1].id : 0x7fffffff;
   for (;;) {
+    if (limit > 0 && games.length >= limit) break;
     const remaining = limit > 0 ? limit - games.length : PAGE_SIZE;
     const pageSize = Math.min(PAGE_SIZE, remaining);
     // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
@@ -147,8 +153,7 @@ async function fetchGames(auth, limit = 0) {
       'websites.url,websites.category,screenshots.image_id,',
       'collection.id,collection.name;',
       `where id < ${cursor} & cover != null & first_release_date != null `,
-      '& version_parent = null ',
-      limit > 0 ? '& collection != null;' : ';',
+      '& version_parent = null;',
       'sort id desc;',
       `limit ${pageSize};`,
     ].join('');
@@ -554,8 +559,23 @@ async function run(overrides = {}) {
   };
 
   log('拉取游戏列表');
-  const games = await fetchGames(auth, opts.gameLimit);
+  let resumed = [];
+  if (opts.resumeFile) {
+    try {
+      const parsed = JSON.parse(await readFile(opts.resumeFile, 'utf8'));
+      if (Array.isArray(parsed)) resumed = parsed;
+      log(`续传 ${resumed.length} 条`);
+    } catch (error) {
+      log(`续传文件读取失败，改拉全量：${error?.message ?? error}`);
+    }
+  }
+  const games = await fetchGames(auth, opts.gameLimit, resumed);
   log(`共 ${games.length} 款`);
+
+  if (opts.dumpFile) {
+    await writeFile(opts.dumpFile, JSON.stringify(games));
+    log(`已写出续传文件（${games.length} 条）`);
+  }
 
   log('拉取系列');
   const collections = await fetchCollections(auth);
