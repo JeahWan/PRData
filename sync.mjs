@@ -421,7 +421,33 @@ async function fetchCollections(auth) {
   return collections;
 }
 
-/** 系列归属：collectionId → 名称、gameId → collectionId */
+/**
+ * 当前世代之前的主机 / 掌机平台 id（IGDB 固定值）。
+ * 与客户端系列补完的剔除规则一致：一款游戏只有这些平台的版本时，
+ * 视为 PS4 / Xbox 360 / Switch 之前的旧作。Xbox 360 保留。
+ */
+const LEGACY_PLATFORM_IDS = new Set([
+  // PlayStation 1 / 2 / 3、PSP、PS Vita
+  7, 8, 9, 38, 46,
+  // 初代 Xbox
+  11,
+  // 任天堂 Switch 之前的历代主机 / 掌机
+  4, 5, 18, 19, 20, 21, 22, 24, 33, 37, 41, 137, 159, 378,
+  // Sega 等老平台
+  23, 29, 30, 32, 35, 64, 84, 86,
+  // Atari / 其他
+  15, 16, 25, 26, 27, 50, 51, 52, 57, 59, 60, 62, 63, 65, 66, 77, 79,
+  80, 120,
+]);
+
+/** 游戏平台 id 列表（兼容 platforms 里是对象或数字） */
+function platformIdsOf(game) {
+  return (game.platforms ?? [])
+    .map((item) => (typeof item === 'object' ? item?.id : item))
+    .filter((id) => Number.isInteger(id));
+}
+
+/** 系列归属：collectionId → 名称、gameId → collectionId、旧平台独占游戏 id */
 function buildCollections(games, collections) {
   const names = {};
   const gamesToCollection = {};
@@ -445,7 +471,20 @@ function buildCollections(games, collections) {
       gamesToCollection[game.id] = id;
     }
   }
-  return { names, games: gamesToCollection };
+
+  // 预计算「只有上世代之前平台」的系列成员，客户端据此剔除旧作，
+  // 不用临时拉 meta 分片判断平台。只保留真正属于系列的游戏，控制体积。
+  const legacy = [];
+  for (const game of games) {
+    if (gamesToCollection[game.id] == null) continue;
+    const platforms = platformIdsOf(game);
+    if (platforms.length === 0) continue;
+    if (platforms.every((id) => LEGACY_PLATFORM_IDS.has(id))) {
+      legacy.push(game.id);
+    }
+  }
+
+  return { names, games: gamesToCollection, legacy };
 }
 
 const hotScore = (game) =>
