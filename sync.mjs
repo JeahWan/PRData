@@ -17,8 +17,8 @@
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
- * 调试期暂时只产出热门前 2 万款（`--game-limit 20000`），产物小、
- * 客户端加载快；恢复全量时把 gameLimit 改成 0 或传 `--game-limit 0`。
+ * 调试期暂时只拉取最新 2 万条游戏（`--game-limit 20000`），请求数和
+ * 产物都小很多；恢复全量时把 gameLimit 改成 0 或传 `--game-limit 0`。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -42,8 +42,8 @@ const DETAIL_SHARDS = 64;
 const DEFAULT_DETAIL_LIMIT = 50000;
 
 /**
- * 暂时只保留热门前 2 万款，调试方便、生成与加载都更快。
- * 恢复全量时改成 0（或传 `--game-limit 0`）。
+ * 调试期只拉取最新 20000 条游戏（id 降序），请求数从 500+ 降到 40 次，
+ * 产物和客户端索引都小很多。恢复全量时改成 0（或传 `--game-limit 0`）。
  */
 const DEFAULT_GAME_LIMIT = 20000;
 const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
@@ -123,11 +123,19 @@ async function igdb({ token, clientId }, endpoint, body) {
   throw new Error(`${endpoint} 重试 ${MAX_RETRY} 次仍失败`);
 }
 
-/** 拉全部游戏（按 id 游标翻页）。一次请求即带出详情字段。 */
-async function fetchGames(auth) {
+/**
+ * 拉取游戏（按 id 游标翻页）。一次请求即带出详情字段。
+ *
+ * [limit] 为 0 时拉全量；调试期传 20000，只拉最新 2 万条，
+ * 请求数从 500+ 降到 40 次。按 id 降序：新游戏优先，
+ * 老游戏可能不在快照里。
+ */
+async function fetchGames(auth, limit = 0) {
   const games = [];
-  let cursor = 0;
+  let cursor = 0x7fffffff;
   for (;;) {
+    const remaining = limit > 0 ? limit - games.length : PAGE_SIZE;
+    const pageSize = Math.min(PAGE_SIZE, remaining);
     // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
     const body = [
       'fields id,name,summary,alternative_names.name,cover.image_id,',
@@ -137,10 +145,10 @@ async function fetchGames(auth) {
       'involved_companies.publisher,keywords.name,themes.name,',
       'websites.url,websites.category,screenshots.image_id,',
       'collection.id,collection.name;',
-      `where id > ${cursor} & cover != null & first_release_date != null`,
+      `where id < ${cursor} & cover != null & first_release_date != null`,
       '& version_parent = null;',
-      'sort id asc;',
-      `limit ${PAGE_SIZE};`,
+      'sort id desc;',
+      `limit ${pageSize};`,
     ].join('');
 
     const page = await igdb(auth, 'games', body);
@@ -148,10 +156,11 @@ async function fetchGames(auth) {
 
     games.push(...page);
     cursor = page[page.length - 1].id;
-    if (games.length % 20000 < PAGE_SIZE) {
+    if (games.length % 5000 < PAGE_SIZE) {
       log(`已拉取 ${games.length} 条`);
     }
-    if (page.length < PAGE_SIZE) break;
+    if (limit > 0 && games.length >= limit) break;
+    if (page.length < pageSize) break;
 
     await sleep(REQUEST_GAP_MS);
   }
@@ -435,12 +444,6 @@ function buildCollections(games, collections) {
 const hotScore = (game) =>
   (game.total_rating_count ?? 0) + (game.hypes ?? 0);
 
-/** 按热度取前 N 款；0 或超出总量时返回全部 */
-function pickTopGames(games, limit) {
-  if (!limit || limit <= 0 || limit >= games.length) return games;
-  return [...games].sort((a, b) => hotScore(b) - hotScore(a)).slice(0, limit);
-}
-
 /** 把一份游戏列表写成一套完整快照 */
 async function writeDataset(
   dir,
@@ -549,7 +552,7 @@ async function run(overrides = {}) {
   };
 
   log('拉取游戏列表');
-  const games = await fetchGames(auth);
+  const games = await fetchGames(auth, opts.gameLimit);
   log(`共 ${games.length} 款`);
 
   log('拉取系列');
@@ -557,10 +560,9 @@ async function run(overrides = {}) {
   log(`共 ${collections.length} 个系列`);
 
   const version = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-  const mainGames = pickTopGames(games, opts.gameLimit);
   await writeDataset(
     opts.outDir,
-    mainGames,
+    games,
     dict,
     collections,
     opts.detailLimit,
