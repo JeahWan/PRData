@@ -150,7 +150,7 @@ async function fetchGames(auth, limit = 0, resumed = []) {
     // version_parent = null：排除「某个版本的子条目」，同一款游戏只保留主条目
     const body = [
       'fields id,name,summary,alternative_names.name,cover.image_id,',
-      'first_release_date,game_type,status,parent_game,dlcs,remakes,remasters,',
+      'first_release_date,game_type,status,parent_game,dlcs,',
       'genres.id,genres.name,platforms.id,',
       'game_modes.id,player_perspectives.id,',
       'multiplayer_modes.*,age_ratings.*,external_games.*,',
@@ -363,11 +363,9 @@ function buildMetaEntry(game) {
   if (typeof game.status === 'number' && game.status > 0) {
     meta.st = game.status;
   }
-  // DLC / 重制 / 复刻都是 game 反向关联的 id 数组，截断控制体积
+  // DLC 反向关联的 id 数组，截断控制体积
   if (typeof game.parent_game === 'number') meta.par = game.parent_game;
   if (game.dlcs?.length) meta.dlc = game.dlcs.slice(0, 10);
-  if (game.remakes?.length) meta.rem = game.remakes.slice(0, 5);
-  if (game.remasters?.length) meta.rmk = game.remasters.slice(0, 5);
   // 只要判断有无中文，存 1 即可
   if (hasChineseSupport(game)) meta.zh = 1;
   return meta;
