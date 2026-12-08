@@ -144,30 +144,29 @@ const CJK_RE = /[㐀-䶿一-鿿]/;
  * 平台的名称基本是 PS5 / Xbox Series X|S 这类缩写，保留原文。
  */
 const GENRE_ZH = {
-  1: '点击冒险',
-  2: '格斗',
-  3: '射击',
-  4: '音乐',
-  5: '平台跳跃',
-  6: '解谜',
-  7: '竞速',
-  8: '即时策略',
-  9: '角色扮演',
-  10: '模拟',
-  11: '体育',
-  12: '策略',
-  13: '回合制策略',
-  14: '战术',
-  15: '砍杀/清版',
-  16: '问答',
-  17: '弹球',
-  18: '冒险',
-  19: '独立',
-  20: '街机',
-  21: '视觉小说',
-  22: '卡牌/桌游',
-  23: 'MOBA',
-  24: '教育',
+  2: '点击冒险', // Point-and-click
+  4: '格斗', // Fighting
+  5: '射击', // Shooter
+  7: '音乐', // Music
+  8: '平台跳跃', // Platform
+  9: '解谜', // Puzzle
+  10: '竞速', // Racing
+  11: '即时策略', // Real Time Strategy
+  12: '角色扮演', // Role-playing (RPG)
+  13: '模拟', // Simulator
+  14: '体育', // Sport
+  15: '策略', // Strategy
+  16: '回合制策略', // Turn-based strategy
+  24: '战术', // Tactical
+  25: '砍杀/清版', // Hack and slash/Beat 'em up
+  26: '问答', // Quiz/Trivia
+  30: '弹球', // Pinball
+  31: '冒险', // Adventure
+  32: '独立', // Indie
+  33: '街机', // Arcade
+  34: '视觉小说', // Visual Novel
+  35: '卡牌/桌游', // Card & Board Game
+  36: 'MOBA', // MOBA
 };
 
 /** 从别名里挑一个中文名，没有返回 null */
