@@ -1,8 +1,7 @@
 name: IGDB 快照同步
 
 # 每天北京时间 4:17 跑一次（UTC 20:17，避开整点的排队高峰）。
-# 产物写两套：data/（全量，profile/release）与 data-debug/（热门前 5 万，debug），
-# 客户端经 jsDelivr 读取。
+# 产物写在 data/ 下，客户端经 jsDelivr 读取。
 #
 # 为什么跑在这个仓库而不是主仓库：
 # 主仓库是私有仓库，Actions 一直排队拿不到 runner；本仓库是公开仓库，
@@ -50,7 +49,7 @@ jobs:
           set -euo pipefail
           git config user.name "igdb-bot"
           git config user.email "igdb-bot@users.noreply.github.com"
-          git add data data-debug
+          git add data
           # amend 保持单 commit，避免每天几十 MB 产物把仓库撑大
           if git diff --cached --quiet; then
             echo "产物无变化，跳过提交"
@@ -73,13 +72,6 @@ jobs:
             echo "data/recommend.json"
             echo "data/collections.json"
             echo "data/latest.json"
-            for i in $(seq 0 7); do echo "data-debug/index/$i.json"; done
-            for i in $(seq 0 255); do echo "data-debug/meta/$i.json"; done
-            for i in $(seq 0 63); do echo "data-debug/detail/$i.json"; done
-            echo "data-debug/dict.json"
-            echo "data-debug/recommend.json"
-            echo "data-debug/collections.json"
-            echo "data-debug/latest.json"
           } | xargs -P 6 -I{} \
             curl -s -o /dev/null -m 8 \
             "https://purge.jsdelivr.net/gh/JeahWan/PRData@main/{}"
