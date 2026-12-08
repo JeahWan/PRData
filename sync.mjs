@@ -285,28 +285,31 @@ const PERSPECTIVE_ZH = {
   7: 'VR',
 };
 
-/** 分级机构与等级（只取 ESRB / PEGI，其余一个游戏一般也只引用这两个） */
-const AGE_ORG = {
-  1: 'ESRB',
-  2: 'PEGI',
-};
-
-const ESRB_ZH = {
-  1: 'EC',
-  2: 'E',
-  3: 'E10+',
-  4: 'T',
-  5: 'M',
-  6: 'AO',
-  7: 'RP',
-};
-
-const PEGI_ZH = {
-  1: '3+',
-  2: '7+',
-  3: '12+',
-  4: '16+',
-  5: '18+',
+/**
+ * 分级机构与等级。IGDB 新数据用 organization，老数据只有 category，
+ * 两者枚举值相同，都按同一张表映射。
+ */
+const AGE_RATING_ZH = {
+  1: {
+    name: 'ESRB',
+    levels: { 1: 'EC', 2: 'E', 3: 'E10+', 4: 'T', 5: 'M', 6: 'AO', 7: 'RP' },
+  },
+  2: {
+    name: 'PEGI',
+    levels: { 1: '3+', 2: '7+', 3: '12+', 4: '16+', 5: '18+' },
+  },
+  3: {
+    name: 'CERO',
+    levels: { 1: 'A', 2: 'B', 3: 'C', 4: 'D', 5: 'Z' },
+  },
+  4: {
+    name: 'USK',
+    levels: { 1: '0', 2: '6', 3: '12', 4: '16', 5: '18' },
+  },
+  7: {
+    name: 'ACB',
+    levels: { 1: 'G', 2: 'PG', 3: 'M', 4: 'MA15+', 5: 'R18+', 6: 'RC' },
+  },
 };
 
 /** 语言支持里 name 含 Chinese 即视为有中文 */
@@ -407,13 +410,10 @@ function buildDetailEntry(game) {
 
   const ages = [];
   for (const item of game.age_ratings ?? []) {
-    const org = AGE_ORG[item?.organization];
+    const org = AGE_RATING_ZH[item?.organization ?? item?.category];
     if (!org) continue;
-    const level =
-      item.organization === 1
-        ? ESRB_ZH[item.rating]
-        : PEGI_ZH[item.rating];
-    if (level) ages.push(`${org} ${level}`);
+    const level = org.levels[item.rating];
+    if (level) ages.push(`${org.name} ${level}`);
   }
   if (ages.length) detail.age = uniqueStrings(ages, 4);
 
@@ -444,12 +444,19 @@ function buildDetailEntry(game) {
     if (Object.keys(flags).length) detail.mp = flags;
   }
 
-  const externals = (game.external_games ?? [])
-    .map((item) => [item?.category, item?.uid, item?.name, item?.url])
-    .filter(
-      (item) => typeof item[0] === 'number' && typeof item[1] === 'string',
-    )
-    .slice(0, 6);
+  // uid 有时是数字（Steam appid），统一转字符串，否则会整条被过滤掉
+  const externals = [];
+  for (const item of game.external_games ?? []) {
+    if (typeof item?.category !== 'number') continue;
+    if (item.uid == null) continue;
+    externals.push([
+      item.category,
+      String(item.uid),
+      item.name ?? null,
+      item.url ?? null,
+    ]);
+    if (externals.length >= 6) break;
+  }
   if (externals.length) detail.ext = externals;
 
   return detail;
