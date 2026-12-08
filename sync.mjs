@@ -17,10 +17,8 @@
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
- * 一次运行同时产出两套快照：
- *   data/        全量（profile / release 包使用）
- *   data-debug/  热门前 5 万款（debug 包使用，索引更小、解析更快）
- * 调试集从同一份游戏列表截断，不会重复请求 IGDB。
+ * 调试期暂时只产出热门前 2 万款（`--game-limit 20000`），产物小、
+ * 客户端加载快；恢复全量时把 gameLimit 改成 0 或传 `--game-limit 0`。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -33,7 +31,6 @@
 
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
 const IGDB_BASE = 'https://api.igdb.com/v4';
@@ -43,8 +40,12 @@ const INDEX_SHARDS = 8;
 const META_SHARDS = 256;
 const DETAIL_SHARDS = 64;
 const DEFAULT_DETAIL_LIMIT = 50000;
-/** debug 快照保留的游戏数（按热度取前 N） */
-const DEFAULT_DEBUG_LIMIT = 50000;
+
+/**
+ * 暂时只保留热门前 2 万款，调试方便、生成与加载都更快。
+ * 恢复全量时改成 0（或传 `--game-limit 0`）。
+ */
+const DEFAULT_GAME_LIMIT = 20000;
 const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
 const MAX_RETRY = 4;
 
@@ -63,11 +64,8 @@ function parseOptions(argv = args) {
   return {
     outDir,
     detailLimit: Number(value('--detail-limit', DEFAULT_DETAIL_LIMIT)),
-    // 0 表示全量
-    gameLimit: Number(value('--game-limit', 0)),
-    // debug 快照热门前 N，0 表示不产出调试快照
-    debugLimit: Number(value('--debug-limit', DEFAULT_DEBUG_LIMIT)),
-    debugOutDir: path.resolve(value('--debug-out', `${outDir}-debug`)),
+    // 0 表示全量；默认 2 万是临时调试设置
+    gameLimit: Number(value('--game-limit', DEFAULT_GAME_LIMIT)),
   };
 }
 
@@ -529,7 +527,7 @@ async function writeDataset(
   );
 }
 
-/** 拉数据并写出全量 / debug 两套快照 */
+/** 拉数据并写出一套快照 */
 async function run(overrides = {}) {
   const opts = { ...options, ...overrides };
 
@@ -569,30 +567,10 @@ async function run(overrides = {}) {
     version,
   );
 
-  if (opts.debugLimit > 0) {
-    const debugGames = pickTopGames(games, opts.debugLimit);
-    await writeDataset(
-      opts.debugOutDir,
-      debugGames,
-      dict,
-      collections,
-      opts.detailLimit,
-      version,
-    );
-  }
-
   log(`完成，版本 ${version}`);
 }
 
-// 被 sync-debug.mjs import 时不自动执行
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isMain) {
-  run().catch((error) => {
-    console.error(`[igdb] 失败：${error?.message ?? error}`);
-    process.exit(1);
-  });
-}
-
-export { run };
+run().catch((error) => {
+  console.error(`[igdb] 失败：${error?.message ?? error}`);
+  process.exit(1);
+});
