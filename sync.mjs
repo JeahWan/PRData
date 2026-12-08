@@ -127,8 +127,10 @@ async function igdb({ token, clientId }, endpoint, body) {
  * 拉取游戏（按 id 游标翻页）。一次请求即带出详情字段。
  *
  * [limit] 为 0 时拉全量；调试期传 20000，只拉最新 2 万条，
- * 请求数从 500+ 降到 40 次。按 id 降序：新游戏优先，
- * 老游戏可能不在快照里。
+ * 请求数从 500+ 降到 40 次。按 id 降序：新游戏优先。
+ *
+ * 调试集额外只收「有系列归属」的游戏，否则最新 2 万条里属于
+ * collection 的很少，系列补完会算不出东西；全量模式不加这个条件。
  */
 async function fetchGames(auth, limit = 0) {
   const games = [];
@@ -145,8 +147,9 @@ async function fetchGames(auth, limit = 0) {
       'involved_companies.publisher,keywords.name,themes.name,',
       'websites.url,websites.category,screenshots.image_id,',
       'collection.id,collection.name;',
-      `where id < ${cursor} & cover != null & first_release_date != null`,
-      '& version_parent = null;',
+      `where id < ${cursor} & cover != null & first_release_date != null `,
+      '& version_parent = null ',
+      limit > 0 ? '& collection != null;' : ';',
       'sort id desc;',
       `limit ${pageSize};`,
     ].join('');
