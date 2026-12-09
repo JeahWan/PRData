@@ -348,6 +348,10 @@ function buildMetaEntry(game) {
   const meta = { r: game.first_release_date };
   const rating = game.total_rating ?? game.aggregated_rating;
   if (typeof rating === 'number') meta.s = Math.round(rating * 10) / 10;
+  // 评分人数：客户端按类型浏览时用它排序（热度近似值）
+  if (typeof game.total_rating_count === 'number' && game.total_rating_count > 0) {
+    meta.c = game.total_rating_count;
+  }
   if (game.genres?.length) meta.g = game.genres.map((item) => item.id);
   if (game.platforms?.length) meta.p = game.platforms.map((item) => item.id);
   const developers = uniqueStrings(
@@ -544,7 +548,8 @@ function buildRecommend(games) {
     });
   }
 
-  // 类型：按快照内出现次数取前 6 个，各自取热度最高的 20 款
+  // 类型：快照里出现过的全部类型，按作品数从多到少，各自取热度最高的 20 款。
+  // 客户端首页只展示前 7 个，其余在「查看更多游戏类型」里切换。
   const genreCounts = new Map();
   const genreNames = new Map();
   for (const game of games) {
@@ -556,7 +561,6 @@ function buildRecommend(games) {
   }
   const topGenres = [...genreCounts.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
     .map((entry) => entry[0]);
   for (const genreId of topGenres) {
     const picks = byPopularity
@@ -785,7 +789,8 @@ async function writeDataset(
   for (const game of games) {
     indexShards[game.id % INDEX_SHARDS].push(buildIndexEntry(game));
     const meta = buildMetaEntry(game);
-    if (meta.r || meta.s || meta.d?.length) {
+    // 带类型的条目一律保留：客户端按类型浏览依赖 meta 里的 g 字段
+    if (meta.r || meta.s || meta.d?.length || meta.g?.length) {
       metaShards[game.id % META_SHARDS][String(game.id)] = meta;
     }
   }
