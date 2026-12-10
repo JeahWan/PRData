@@ -896,6 +896,27 @@ async function writeDataset(
     }
   }
 
+  // 快速快照（--game-limit 限量）的游戏列表只有最新 5 万条，系列归属
+  // 会缺掉大部分成员，不能覆盖上一次全量快照的 collections.json；
+  // 写盘前先读出来原样保留，并把条目数写进 latest 供客户端校验。
+  const slim = version.endsWith('-slim');
+  let previousCollections = null;
+  let collectionsGames = null;
+  if (slim) {
+    try {
+      previousCollections = await readFile(
+        path.join(dir, 'collections.json'),
+        'utf8',
+      );
+      const games = JSON.parse(previousCollections)?.games;
+      if (games && typeof games === 'object') {
+        collectionsGames = Object.keys(games).length;
+      }
+    } catch {
+      // 首次运行 / 旧版本没有系列数据：本次快速快照不提供
+    }
+  }
+
   await rm(dir, { recursive: true, force: true });
   await mkdir(path.join(dir, 'index'), { recursive: true });
   await mkdir(path.join(dir, 'meta'), { recursive: true });
@@ -923,11 +944,22 @@ async function writeDataset(
 
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
-  const collectionsJson = buildCollections(games, collections);
-  await writeFile(
-    path.join(dir, 'collections.json'),
-    JSON.stringify(collectionsJson),
-  );
+  if (slim) {
+    // 快速快照不重建系列数据，保留上一次全量快照的版本
+    if (previousCollections != null) {
+      await writeFile(
+        path.join(dir, 'collections.json'),
+        previousCollections,
+      );
+    }
+  } else {
+    const collectionsJson = buildCollections(games, collections);
+    await writeFile(
+      path.join(dir, 'collections.json'),
+      JSON.stringify(collectionsJson),
+    );
+    collectionsGames = Object.keys(collectionsJson.games).length;
+  }
 
   await writeFile(
     path.join(dir, 'recommend.json'),
@@ -942,6 +974,9 @@ async function writeDataset(
     metaShards: META_SHARDS,
     detailShards: DETAIL_SHARDS,
     collections: true,
+    // 系列归属条目数：客户端用来校验 collections.json 是否完整，
+    // 避免 CDN 单文件缓存串车时把旧子集 / 快速快照落盘
+    ...(typeof collectionsGames === 'number' ? { collectionsGames } : {}),
   };
   await writeFile(path.join(dir, 'latest.json'), JSON.stringify(latest));
 
