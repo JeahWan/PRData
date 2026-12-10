@@ -151,6 +151,10 @@ async function fetchGames(auth, limit = 0, resumed = []) {
     const body = [
       'fields id,name,summary,alternative_names.name,cover.image_id,',
       'first_release_date,game_type,status,parent_game,dlcs,',
+      // 本体侧的衍生内容反向关联（DLC / 扩展 / 捆绑 / 重制 / 复刻 /
+      // 更新 / 移植 / 分支），详情页按类型分组展示
+      'expansions,bundles,standalone_expansions,remakes,remasters,',
+      'expanded_games,ports,forks,',
       'genres.id,genres.name,platforms.id,',
       'game_modes.id,player_perspectives.id,',
       'multiplayer_modes.*,age_ratings.*,external_games.*,',
@@ -370,6 +374,26 @@ function buildMetaEntry(game) {
   // DLC 反向关联的 id 数组，截断控制体积
   if (typeof game.parent_game === 'number') meta.par = game.parent_game;
   if (game.dlcs?.length) meta.dlc = game.dlcs.slice(0, 10);
+
+  // 本体侧全部衍生条目的反向关联 id。客户端按每个条目自己的
+  // gameType 分组（DLC / 扩展包 / 捆绑包 / 重制版 / 复刻版 / 更新……），
+  // 不再需要扫全部分片建反向索引。
+  const related = [
+    ...new Set(
+      [
+        ...(game.dlcs ?? []),
+        ...(game.expansions ?? []),
+        ...(game.bundles ?? []),
+        ...(game.standalone_expansions ?? []),
+        ...(game.remakes ?? []),
+        ...(game.remasters ?? []),
+        ...(game.expanded_games ?? []),
+        ...(game.ports ?? []),
+        ...(game.forks ?? []),
+      ].filter((id) => typeof id === 'number' && id !== game.id),
+    ),
+  ];
+  if (related.length) meta.rel = related.slice(0, 60);
   // 只要判断有无中文，存 1 即可
   if (hasChineseSupport(game)) meta.zh = 1;
   return meta;
