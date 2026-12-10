@@ -358,7 +358,11 @@ function buildMetaEntry(game) {
     meta.c = game.total_rating_count;
   }
   if (game.genres?.length) meta.g = game.genres.map((item) => item.id);
-  if (game.platforms?.length) meta.p = game.platforms.map((item) => item.id);
+  if (game.platforms?.length) {
+    meta.p = game.platforms
+      .map((item) => item.id)
+      .filter((id) => !EXCLUDED_PLATFORM_IDS.has(id));
+  }
   const developers = uniqueStrings(
     (game.involved_companies ?? [])
       .filter((item) => item?.developer)
@@ -689,6 +693,12 @@ const PC_MIN_YEAR = 2013;
 /** IGDB status 8 = 已下架（delisted），不进快照 */
 const DELISTED_STATUS = 8;
 
+/**
+ * 已停运 / 重复的平台：Google Stadia（170）与重复条目（203）。
+ * 元数据平台列表、分平台发售日、平台字典里都不输出。
+ */
+const EXCLUDED_PLATFORM_IDS = new Set([170, 203]);
+
 /** 游戏平台 id 列表（兼容 platforms 里是对象或数字） */
 function platformIdsOf(game) {
   return (game.platforms ?? [])
@@ -768,6 +778,8 @@ async function fetchGameExtras(auth, gameIds) {
     ) {
       return;
     }
+    // 已停运 / 重复平台（Stadia 等）不进分平台发售日
+    if (EXCLUDED_PLATFORM_IDS.has(row.platform)) return;
     let perGame = dates.get(row.game);
     if (!perGame) dates.set(row.game, (perGame = new Map()));
     const current = perGame.get(row.platform);
@@ -1011,7 +1023,9 @@ async function run(overrides = {}) {
       genres.map((item) => [item.id, GENRE_ZH[item.id] ?? item.name]),
     ),
     platforms: Object.fromEntries(
-      platforms.map((item) => [item.id, item.name]),
+      platforms
+        .filter((item) => !EXCLUDED_PLATFORM_IDS.has(item.id))
+        .map((item) => [item.id, item.name]),
     ),
     gameTypes: GAME_TYPE_ZH,
     gameModes: GAME_MODE_ZH,
