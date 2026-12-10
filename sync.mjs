@@ -20,6 +20,7 @@
  *
  * 快照只包含本世代游戏：有 PS4 / PS5 / Xbox One / Xbox Series /
  * Switch / Switch 2 平台，或者有 PC 版且首发不早于 2013 年。
+ * 另外剔除 IGDB status 8（已下架）的游戏。
  *
  * 流水线分两段跑（兼顾快速可用与数据完整）：
  *   1. `--game-limit 50000 --dump .sync-games.json`：拉最新 5 万条，
@@ -685,6 +686,9 @@ const PC_PLATFORM_ID = 6;
 /** PC 游戏保留的最低首发年份（与 PS4 / Xbox One 世代对齐） */
 const PC_MIN_YEAR = 2013;
 
+/** IGDB status 8 = 已下架（delisted），不进快照 */
+const DELISTED_STATUS = 8;
+
 /** 游戏平台 id 列表（兼容 platforms 里是对象或数字） */
 function platformIdsOf(game) {
   return (game.platforms ?? [])
@@ -841,8 +845,13 @@ async function writeDataset(
   // 客户端不再需要按平台或世代做额外剔除。
   const totalGames = games.length;
   games = games.filter(isCurrentGenGame);
+  const currentGenCount = games.length;
+  // IGDB status 8 = 已下架（delisted），没有在售渠道，直接不进快照。
+  // 其余状态（未发售 / 抢先体验 / 停运 / 取消 / 传闻）保留，客户端按 st 打标签。
+  games = games.filter((game) => game.status !== DELISTED_STATUS);
   log(
-    `[${path.basename(dir)}] 本世代过滤：${totalGames} → ${games.length} 款`,
+    `[${path.basename(dir)}] 本世代过滤：${totalGames} → ${currentGenCount} 款，` +
+      `下架过滤：${currentGenCount} → ${games.length} 款`,
   );
 
   const indexShards = Array.from({ length: INDEX_SHARDS }, () => []);
