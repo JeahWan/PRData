@@ -483,12 +483,48 @@ function buildDetailEntry(game) {
     if (Object.keys(flags).length) detail.mp = flags;
   }
 
-  // 外部商店：来源字段是 external_game_source，uid 有时是数字（Steam appid）
+  // 外部商店：只保留 Steam / GOG / Epic / PlayStation / Xbox / Nintendo。
+  // 来源字段是 external_game_source，uid 有时是数字（Steam appid）；
+  // 11 / 31 / 54 都是微软（Microsoft Store / Xbox 360 Marketplace / Xbox）。
+  // Nintendo eShop 目前没有固定编号出现在快照里，按域名兜底。
+  const storeSources = new Set([
+    1, // Steam
+    5, // GOG
+    11, // Microsoft Store
+    26, // Epic Games Store
+    31, // Xbox 360 Marketplace
+    36, // PlayStation Store
+    54, // Xbox / Microsoft Store
+  ]);
+  const storeHosts = [
+    'store.steampowered.com',
+    'gog.com',
+    'store.epicgames.com',
+    'store.playstation.com',
+    'microsoft.com',
+    'xbox.com',
+    'nintendo.com',
+    'nintendo.co.jp',
+  ];
+  const isStoreLink = (source, url) => {
+    if (storeSources.has(source)) return true;
+    if (!url) return false;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return storeHosts.some(
+        (item) => host === item || host.endsWith(`.${item}`),
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const externals = [];
   for (const item of game.external_games ?? []) {
     const source = item?.external_game_source;
     if (typeof source !== 'number') continue;
     if (item.uid == null) continue;
+    if (!isStoreLink(source, item.url)) continue;
     externals.push([source, String(item.uid), item.url ?? null]);
     if (externals.length >= 6) break;
   }
