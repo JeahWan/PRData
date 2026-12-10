@@ -160,7 +160,7 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       'multiplayer_modes.*,age_ratings.*,external_games.*,',
       'artworks.image_id,',
       'language_supports.language.name,',
-      'total_rating,aggregated_rating,total_rating_count,hypes,',
+      'total_rating,aggregated_rating,total_rating_count,hypes,metacritic,',
       'involved_companies.company.name,involved_companies.developer,',
       'involved_companies.publisher,keywords.name,themes.name,',
       'websites.url,websites.category,screenshots.image_id,',
@@ -352,6 +352,10 @@ function buildMetaEntry(game) {
   const meta = { r: game.first_release_date };
   const rating = game.total_rating ?? game.aggregated_rating;
   if (typeof rating === 'number') meta.s = Math.round(rating * 10) / 10;
+  // Metacritic 官方分数（媒体未收录时没有）：卡片优先展示它
+  if (typeof game.metacritic === 'number' && game.metacritic > 0) {
+    meta.mc = game.metacritic;
+  }
   // 评分人数：客户端按类型浏览时用它排序（热度近似值）
   if (typeof game.total_rating_count === 'number' && game.total_rating_count > 0) {
     meta.c = game.total_rating_count;
@@ -424,8 +428,10 @@ function buildDetailEntry(game) {
   const site = (game.websites ?? []).find((item) => item?.category === 1)?.url;
   if (site) detail.web = site;
 
-  const rating = game.total_rating ?? game.aggregated_rating;
-  if (typeof rating === 'number' && rating > 0) detail.mc = Math.round(rating);
+  // Metacritic 官方分数（不是 total_rating 的混合分）
+  if (typeof game.metacritic === 'number' && game.metacritic > 0) {
+    detail.mc = game.metacritic;
+  }
 
   const tags = uniqueStrings(
     [
@@ -537,7 +543,11 @@ function buildDetailEntry(game) {
 function buildRecommend(games) {
   const now = Math.floor(Date.now() / 1000);
 
-  /** 卡片字段：[id, name, coverImageId, year, rating, 中文名] */
+  /**
+   * 卡片字段：[id, name, coverImageId, year, rating, 中文名, gameType, mc]
+   * rating 优先存 Metacritic 官方分，没有时退回 IGDB 综合评分；
+   * mc = 1 表示 rating 来自 Metacritic，客户端据此决定是否显示 MC 标。
+   */
   const item = (game) => {
     const meta = buildMetaEntry(game);
     const year = meta.r ? new Date(meta.r * 1000).getUTCFullYear() : null;
@@ -547,19 +557,21 @@ function buildRecommend(games) {
         6,
       ),
     );
-    const entry = [
+    const mc =
+      typeof game.metacritic === 'number' && game.metacritic > 0
+        ? game.metacritic
+        : null;
+    return [
       game.id,
       game.name,
       game.cover?.image_id ?? null,
       year,
-      meta.s ?? null,
+      mc ?? meta.s ?? null,
       zhName,
+      // gameType 固定占位（本体也是 0），保证 mc 标记的位置稳定
+      typeof game.game_type === 'number' ? game.game_type : 0,
+      mc != null ? 1 : 0,
     ];
-    // 非本体才追加类型，保持产物体积
-    if (typeof game.game_type === 'number' && game.game_type > 0) {
-      entry.push(game.game_type);
-    }
-    return entry;
   };
 
   const byPopularity = [...games].sort(
