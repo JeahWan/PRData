@@ -367,7 +367,9 @@ function buildMetaEntry(game) {
   if (developers.length) meta.d = developers;
   if (game.collection?.id) meta.col = game.collection.id;
 
-  // 发行状态：0 已发售、1 Alpha、2 Beta、3 抢先体验、4 停运、5 取消、6 传闻、7 下架
+  // 发行状态：0 已发售、2 Alpha、3 Beta、4 抢先体验、5 停运、6 取消、7 传闻、8 下架
+  // （IGDB status 枚举：released=0、alpha=2、beta=3、early_access=4、
+  //  offline=5、cancelled=6、rumored=7、delisted=8；1 未使用）
   if (typeof game.status === 'number' && game.status > 0) {
     meta.st = game.status;
   }
