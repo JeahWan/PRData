@@ -819,6 +819,23 @@ async function writeDataset(
     }
   }
 
+  // IGDB 没有「更新 / 章节」等类型的反向关联字段，这类衍生条目只在
+  // 自身 meta 里带 par。这里按 par 反向补进本体的 rel，
+  // 让更新类内容也能挂到本体详情页分组展示。
+  for (const game of games) {
+    const type = game.game_type;
+    if (!(typeof type === 'number' && type > 0)) continue;
+    const parentId = game.parent_game;
+    if (typeof parentId !== 'number' || parentId === game.id) continue;
+    const parent = metaShards[parentId % META_SHARDS][String(parentId)];
+    if (!parent) continue;
+    const rel = new Set(parent.rel ?? []);
+    if (!rel.has(game.id) && rel.size < 60) {
+      rel.add(game.id);
+      parent.rel = [...rel];
+    }
+  }
+
   // 详情只对热度最高的 N 款生成，控制产物体积
   const detailShards = Array.from({ length: DETAIL_SHARDS }, () => ({}));
   const detailTargets = [...games]
