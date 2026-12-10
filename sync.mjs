@@ -997,7 +997,13 @@ async function run(overrides = {}) {
   const collections = await fetchCollections(auth);
   log(`共 ${collections.length} 个系列`);
 
-  const version = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  // 版本号按 GMT+8（北京时间）生成，方便对照运行日志；
+  // 快速快照（--game-limit 限量）带 -slim 后缀，与全量快照区分
+  const stamp = new Date(Date.now() + 8 * 60 * 60 * 1000)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .slice(0, 15);
+  const version = opts.gameLimit > 0 ? `${stamp}-slim` : stamp;
   await writeDataset(
     opts.outDir,
     games,
