@@ -647,7 +647,7 @@ function buildRecommend(games) {
 
   // 类型：快照里出现过的全部类型，按作品数从多到少，各自取热度最高的 60 款。
   // 客户端首页只展示前 7 个，其余在「查看更多游戏类型」里切换；
-  // 类型浏览页打开时会先用这 60 款做预览，扫描完成后再替换为全部游戏。
+  // 类型浏览页打开时先用这 60 款做预览，滚到底按页加载更多。
   const genreCounts = new Map();
   const genreNames = new Map();
   for (const game of games) {
