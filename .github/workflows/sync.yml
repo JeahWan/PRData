@@ -1,8 +1,7 @@
 name: IGDB 快照同步
 
 # 每天北京时间 4:17 跑一次（UTC 20:17，避开整点的排队高峰）。
-# 产物写在 data/ 下：先写最新 5 万条并提交（快速可用），再拉全量覆盖。
-# 客户端经 jsDelivr 读取。
+# 一次生成完整快照后提交，客户端经 jsDelivr 读取。
 #
 # 为什么跑在这个仓库而不是主仓库：
 # 主仓库是私有仓库，Actions 一直排队拿不到 runner；本仓库是公开仓库，
@@ -37,62 +36,26 @@ jobs:
         with:
           node-version: 20
 
-      # 第一段：最新 5 万条先跑完并提交，客户端几分钟内就能用上
-      - name: 生成快速快照（最新 5 万条）
+      - name: 生成完整快照
         env:
           TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
           TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
-        run: node sync.mjs --out data --game-limit 50000 --detail-limit 20000 --dump .sync-games.json
+        run: node sync.mjs --out data --detail-limit ${{ inputs.detail_limit || '50000' }}
 
-      - name: 提交快速快照
+      - name: 提交快照
         run: |
           set -euo pipefail
           git config user.name "igdb-bot"
           git config user.email "igdb-bot@users.noreply.github.com"
           git add data
           if git diff --cached --quiet; then
-            echo "快速快照无变化，跳过提交"
+            echo "快照无变化，跳过提交"
           else
             git commit --amend --no-edit
             git push --force origin main
           fi
 
-      - name: 刷新 CDN 缓存（快速快照）
-        # jsDelivr 对 @main 的分支解析会缓存 12 小时，
-        # 不主动 purge 的话客户端会读到上一版数据
-        run: |
-          set -euo pipefail
-          {
-            for i in $(seq 0 7); do echo "data/index/$i.json"; done
-            for i in $(seq 0 255); do echo "data/meta/$i.json"; done
-            for i in $(seq 0 63); do echo "data/detail/$i.json"; done
-            echo "data/dict.json"
-            echo "data/recommend.json"
-            echo "data/collections.json"
-            echo "data/latest.json"
-          } | xargs -P 6 -I{} \
-            curl -s -o /dev/null -m 8 \
-            "https://purge.jsdelivr.net/gh/JeahWan/PRData@main/{}" || true
-
-      # 第二段：继续拉全量，覆盖快速快照
-      - name: 生成全量快照
-        env:
-          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
-          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
-        run: node sync.mjs --out data --resume .sync-games.json --detail-limit ${{ inputs.detail_limit || '50000' }}
-
-      - name: 提交全量快照
-        run: |
-          set -euo pipefail
-          git add data
-          if git diff --cached --quiet; then
-            echo "全量快照无变化，跳过提交"
-          else
-            git commit --amend --no-edit
-            git push --force origin main
-          fi
-
-      - name: 刷新 CDN 缓存（完整快照）
+      - name: 刷新 CDN 缓存
         # jsDelivr 对 @main 的分支解析会缓存 12 小时，
         # 不主动 purge 的话客户端会读到上一版数据
         run: |
