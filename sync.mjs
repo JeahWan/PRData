@@ -20,14 +20,10 @@
  *
  * 快照只包含本世代游戏：有 PS4 / PS5 / Xbox One / Xbox Series /
  * Switch / Switch 2 平台，或者有 PC 版且首发不早于 2013 年。
- * 这个条件与捆绑包 / MOD 的排除都写在 IGDB 的 where 里。
- * 另外剔除 IGDB status 8（已下架）的游戏。
+ * 这个条件、捆绑包 / MOD 与已下架（IGDB status 8）的排除
+ * 都写在 IGDB 的 where 里，拉取前直接过滤。
  *
- * 流水线分两段跑（兼顾快速可用与数据完整）：
- *   1. `--game-limit 50000 --dump .sync-games.json`：拉符合条件的最新 5 万条，
- *      写快照、提交并刷新 CDN，客户端几分钟内可用；
- *   2. `--resume .sync-games.json`：从游标继续拉剩余，写完整快照，
- *      再次提交并刷新 CDN。
+ * 每次运行都生成完整快照（不再有快速快照 / `-slim` 版本）。
  *
  * 设计取舍：
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
@@ -38,7 +34,7 @@
  * - 输出按 id 取模分片，单文件控制在几 MB，避免 jsDelivr 单文件体积限制。
  */
 
-import { mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
@@ -50,7 +46,7 @@ const META_SHARDS = 256;
 const DETAIL_SHARDS = 64;
 const DEFAULT_DETAIL_LIMIT = 50000;
 
-/** 默认全量；快速测试时传 `--game-limit 50000` */
+/** 默认全量；调试时可传 `--game-limit` 限量拉取（版本号仍按完整快照生成） */
 const DEFAULT_GAME_LIMIT = 0;
 const REQUEST_GAP_MS = 260; // 4 req/s 限流，留一点余量
 const MAX_RETRY = 4;
@@ -179,6 +175,8 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       // 捆绑包（3）与 MOD（5）没有详情页价值，快照直接不收录；
       // 其余衍生类型保留，供本体详情页按类型分组展示。
       '& game_type != 3 & game_type != 5 ',
+      // 已下架（status 8）没有在售渠道，拉取前就排除，少翻页
+      `& status != ${DELISTED_STATUS} `,
       `& (platforms = (${currentGenPlatforms}) `,
       `| (platforms = (${PC_PLATFORM_ID}) & first_release_date >= ${pcMinTimestamp}));`,
       'sort id desc;',
@@ -1001,43 +999,8 @@ async function writeDataset(
     }
   }
 
-  // 快速快照（--game-limit 限量）的游戏列表只有最新 5 万条，系列归属
-  // 会缺掉大部分成员，不能覆盖上一次全量快照的 collections.json；
-  // 写盘前先读出来原样保留，并把条目数写进 latest 供客户端校验。
-  const slim = version.endsWith('-slim');
-  let previousCollections = null;
+  // 系列归属条目数写进 latest，供客户端校验 collections.json 是否完整
   let collectionsGames = null;
-  // 快速快照不重建类型索引：先把上一份全量结果读进内存，
-  // 清目录后原样写回，避免客户端拿不到 genre 文件退回扫描分片。
-  const previousGenres = new Map();
-  if (slim) {
-    try {
-      const genreDir = path.join(dir, 'genre');
-      for (const name of await readdir(genreDir)) {
-        if (!name.endsWith('.json')) continue;
-        previousGenres.set(
-          name,
-          await readFile(path.join(genreDir, name), 'utf8'),
-        );
-      }
-    } catch {
-      // 首次运行 / 旧版本没有类型索引
-    }
-  }
-  if (slim) {
-    try {
-      previousCollections = await readFile(
-        path.join(dir, 'collections.json'),
-        'utf8',
-      );
-      const games = JSON.parse(previousCollections)?.games;
-      if (games && typeof games === 'object') {
-        collectionsGames = Object.keys(games).length;
-      }
-    } catch {
-      // 首次运行 / 旧版本没有系列数据：本次快速快照不提供
-    }
-  }
 
   await rm(dir, { recursive: true, force: true });
   await mkdir(path.join(dir, 'index'), { recursive: true });
@@ -1067,40 +1030,23 @@ async function writeDataset(
 
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
-  if (slim) {
-    // 快速快照不重建系列数据，保留上一次全量快照的版本
-    if (previousCollections != null) {
-      await writeFile(
-        path.join(dir, 'collections.json'),
-        previousCollections,
-      );
-    }
-  } else {
-    const collectionsJson = buildCollections(games, collections);
-    await writeFile(
-      path.join(dir, 'collections.json'),
-      JSON.stringify(collectionsJson),
-    );
-    collectionsGames = Object.keys(collectionsJson.games).length;
-  }
+  const collectionsJson = buildCollections(games, collections);
+  await writeFile(
+    path.join(dir, 'collections.json'),
+    JSON.stringify(collectionsJson),
+  );
+  collectionsGames = Object.keys(collectionsJson.games).length;
 
   // 类型索引：每个类型一个文件，客户端类型页按页取 id
+  const genreIndex = buildGenreIndex(games);
   let genreCount = 0;
-  if (slim) {
-    for (const [name, content] of previousGenres) {
-      await writeFile(path.join(dir, 'genre', name), content);
-    }
-    genreCount = previousGenres.size;
-  } else {
-    const genreIndex = buildGenreIndex(games);
-    for (const [genreId, ids] of genreIndex) {
-      await writeFile(
-        path.join(dir, 'genre', `${genreId}.json`),
-        genreFileContent(version, ids),
-      );
-    }
-    genreCount = genreIndex.size;
+  for (const [genreId, ids] of genreIndex) {
+    await writeFile(
+      path.join(dir, 'genre', `${genreId}.json`),
+      genreFileContent(version, ids),
+    );
   }
+  genreCount = genreIndex.size;
 
   await writeFile(
     path.join(dir, 'recommend.json'),
@@ -1177,13 +1123,12 @@ async function run(overrides = {}) {
   const collections = await fetchCollections(auth);
   log(`共 ${collections.length} 个系列`);
 
-  // 版本号按 GMT+8（北京时间）生成，方便对照运行日志；
-  // 快速快照（--game-limit 限量）带 -slim 后缀，与全量快照区分
+  // 版本号按 GMT+8（北京时间）生成，方便对照运行日志
   const stamp = new Date(Date.now() + 8 * 60 * 60 * 1000)
     .toISOString()
     .replace(/[-:]/g, '')
     .slice(0, 15);
-  const version = opts.gameLimit > 0 ? `${stamp}-slim` : stamp;
+  const version = stamp;
   await writeDataset(
     opts.outDir,
     games,
