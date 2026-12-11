@@ -555,7 +555,14 @@ function buildDetailEntry(game) {
 function buildRecommend(games) {
   const now = Math.floor(Date.now() / 1000);
 
-  /** 卡片字段：[id, name, coverImageId, year, rating, 中文名] */
+  /**
+   * 卡片字段：[id, name, coverImageId, year, rating, 中文名,
+   *           gameType, mc, releaseTs]
+   *
+   * gameType / mc / releaseTs 固定占位，客户端按索引读取；
+   * mc 目前统一输出 0（rating 暂无可靠的 Metacritic 来源标记），
+   * releaseTs 是 first_release_date（秒），备受期待 / 新作发售用它展示具体日期。
+   */
   const item = (game) => {
     const meta = buildMetaEntry(game);
     const year = meta.r ? new Date(meta.r * 1000).getUTCFullYear() : null;
@@ -565,19 +572,17 @@ function buildRecommend(games) {
         6,
       ),
     );
-    const entry = [
+    return [
       game.id,
       game.name,
       game.cover?.image_id ?? null,
       year,
       meta.s ?? null,
       zhName,
+      typeof game.game_type === 'number' ? game.game_type : 0,
+      0,
+      typeof meta.r === 'number' ? meta.r : null,
     ];
-    // 非本体才追加类型，保持产物体积
-    if (typeof game.game_type === 'number' && game.game_type > 0) {
-      entry.push(game.game_type);
-    }
-    return entry;
   };
 
   const byPopularity = [...games].sort(
@@ -606,24 +611,25 @@ function buildRecommend(games) {
     sections.push({
       key: 'new',
       title: '新作发售',
-      subtitle: '最近上市',
+      subtitle: `最近上市 · ${releaseLabel(released[0].first_release_date)}`,
       items: released.map(item),
     });
   }
 
-  // 备受期待：尚未发售、热度最高的 50 款，紧随「新作发售」展示
+  // 备受期待：尚未发售、热度最高的 50 款，展示时按发售日期由近到远排
   const upcoming = games
     .filter((game) => {
       const ts = game.first_release_date;
       return typeof ts === 'number' && ts > now;
     })
     .sort((a, b) => hotScore(b) - hotScore(a))
-    .slice(0, 50);
+    .slice(0, 50)
+    .sort((a, b) => a.first_release_date - b.first_release_date);
   if (upcoming.length) {
     sections.push({
       key: 'upcoming',
       title: '备受期待',
-      subtitle: '即将发售，热度最高',
+      subtitle: `最近 ${releaseLabel(upcoming[0].first_release_date)} 发售`,
       items: upcoming.map(item),
     });
   }
@@ -874,6 +880,12 @@ function buildCollections(games, collections) {
 
 const hotScore = (game) =>
   (game.total_rating_count ?? 0) + (game.hypes ?? 0);
+
+/** 发售日期文案：2026 年 3 月 5 日（UTC，与 year 的取法一致） */
+function releaseLabel(ts) {
+  const date = new Date(ts * 1000);
+  return `${date.getUTCFullYear()} 年 ${date.getUTCMonth() + 1} 月 ${date.getUTCDate()} 日`;
+}
 
 /** 本体 / 重制 / 复刻，与客户端 isCoreGame 保持一致 */
 const CORE_GAME_TYPES = new Set([0, 8, 9]);
