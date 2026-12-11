@@ -20,10 +20,11 @@
  *
  * 快照只包含本世代游戏：有 PS4 / PS5 / Xbox One / Xbox Series /
  * Switch / Switch 2 平台，或者有 PC 版且首发不早于 2013 年。
+ * 这个条件与捆绑包 / MOD 的排除都写在 IGDB 的 where 里。
  * 另外剔除 IGDB status 8（已下架）的游戏。
  *
  * 流水线分两段跑（兼顾快速可用与数据完整）：
- *   1. `--game-limit 50000 --dump .sync-games.json`：拉最新 5 万条，
+ *   1. `--game-limit 50000 --dump .sync-games.json`：拉符合条件的最新 5 万条，
  *      写快照、提交并刷新 CDN，客户端几分钟内可用；
  *   2. `--resume .sync-games.json`：从游标继续拉剩余，写完整快照，
  *      再次提交并刷新 CDN。
@@ -720,6 +721,8 @@ function platformIdsOf(game) {
 
 /**
  * 是否本世代游戏：有本世代主机平台，或者有 PC 版且首发不早于 2013 年。
+ * fetchGames 的 where 已经做了同样的过滤，这里只作兜底，
+ * 防止 IGDB 查询语义差异导致脏数据进快照。
  * 只上旧主机 / 旧掌机、以及 2013 年前的纯 PC 老作都不进快照，
  * 客户端系列补完就不再需要按平台单独剔除。
  */
