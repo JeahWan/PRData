@@ -885,8 +885,11 @@ function releaseLabel(ts) {
   return `${date.getUTCFullYear()} 年 ${date.getUTCMonth() + 1} 月 ${date.getUTCDate()} 日`;
 }
 
-/** 本体 / 重制 / 复刻，与客户端 isCoreGame 保持一致 */
-const CORE_GAME_TYPES = new Set([0, 8, 9]);
+/**
+ * 本体 / 重制 / 复刻 / 扩展版 / 移植版，与客户端 isCoreGame 保持一致。
+ * DLC（1）与扩展包（2）仍不进入类型索引。
+ */
+const CORE_GAME_TYPES = new Set([0, 8, 9, 10, 11]);
 
 /**
  * 类型索引：{ 类型 id: [游戏 id, ...] }，按热度从高到低。
