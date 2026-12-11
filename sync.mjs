@@ -38,7 +38,7 @@
  * - 输出按 id 取模分片，单文件控制在几 MB，避免 jsDelivr 单文件体积限制。
  */
 
-import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 const TWITCH_TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
@@ -611,6 +611,23 @@ function buildRecommend(games) {
     });
   }
 
+  // 备受期待：尚未发售、热度最高的 50 款，紧随「新作发售」展示
+  const upcoming = games
+    .filter((game) => {
+      const ts = game.first_release_date;
+      return typeof ts === 'number' && ts > now;
+    })
+    .sort((a, b) => hotScore(b) - hotScore(a))
+    .slice(0, 50);
+  if (upcoming.length) {
+    sections.push({
+      key: 'upcoming',
+      title: '备受期待',
+      subtitle: '即将发售，热度最高',
+      items: upcoming.map(item),
+    });
+  }
+
   const scored = games
     .filter(
       (game) =>
@@ -858,6 +875,45 @@ function buildCollections(games, collections) {
 const hotScore = (game) =>
   (game.total_rating_count ?? 0) + (game.hypes ?? 0);
 
+/** 本体 / 重制 / 复刻，与客户端 isCoreGame 保持一致 */
+const CORE_GAME_TYPES = new Set([0, 8, 9]);
+
+/**
+ * 类型索引：{ 类型 id: [游戏 id, ...] }，按热度从高到低。
+ *
+ * 客户端类型页直接按页取 id，不再扫描 256 个 meta 分片；
+ * 热度算法与客户端原有逻辑一致（评分人数 × 1000 + 评分）。
+ */
+function buildGenreIndex(games) {
+  const pairs = new Map();
+  for (const game of games) {
+    const type = typeof game.game_type === 'number' ? game.game_type : 0;
+    if (!CORE_GAME_TYPES.has(type)) continue;
+    if (!Array.isArray(game.genres)) continue;
+    const count = game.total_rating_count ?? 0;
+    const rating = game.total_rating ?? game.aggregated_rating ?? 0;
+    const hot = count * 1000 + Math.round(rating);
+    for (const genre of game.genres) {
+      const id = genre?.id;
+      if (typeof id !== 'number') continue;
+      let list = pairs.get(id);
+      if (!list) pairs.set(id, (list = []));
+      list.push([game.id, hot]);
+    }
+  }
+  const index = new Map();
+  for (const [genreId, list] of pairs) {
+    list.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    index.set(genreId, list.map((pair) => pair[0]));
+  }
+  return index;
+}
+
+/** 类型索引文件：{ v, ids }，客户端按版本校验，防止 CDN 串车 */
+function genreFileContent(version, ids) {
+  return JSON.stringify({ v: version, ids });
+}
+
 /** 把一份游戏列表写成一套完整快照 */
 async function writeDataset(
   dir,
@@ -939,6 +995,23 @@ async function writeDataset(
   const slim = version.endsWith('-slim');
   let previousCollections = null;
   let collectionsGames = null;
+  // 快速快照不重建类型索引：先把上一份全量结果读进内存，
+  // 清目录后原样写回，避免客户端拿不到 genre 文件退回扫描分片。
+  const previousGenres = new Map();
+  if (slim) {
+    try {
+      const genreDir = path.join(dir, 'genre');
+      for (const name of await readdir(genreDir)) {
+        if (!name.endsWith('.json')) continue;
+        previousGenres.set(
+          name,
+          await readFile(path.join(genreDir, name), 'utf8'),
+        );
+      }
+    } catch {
+      // 首次运行 / 旧版本没有类型索引
+    }
+  }
   if (slim) {
     try {
       previousCollections = await readFile(
@@ -958,6 +1031,7 @@ async function writeDataset(
   await mkdir(path.join(dir, 'index'), { recursive: true });
   await mkdir(path.join(dir, 'meta'), { recursive: true });
   await mkdir(path.join(dir, 'detail'), { recursive: true });
+  await mkdir(path.join(dir, 'genre'), { recursive: true });
 
   log(`[${path.basename(dir)}] 写索引 / 元数据 / 详情分片`);
   for (let i = 0; i < INDEX_SHARDS; i++) {
@@ -998,6 +1072,24 @@ async function writeDataset(
     collectionsGames = Object.keys(collectionsJson.games).length;
   }
 
+  // 类型索引：每个类型一个文件，客户端类型页按页取 id
+  let genreCount = 0;
+  if (slim) {
+    for (const [name, content] of previousGenres) {
+      await writeFile(path.join(dir, 'genre', name), content);
+    }
+    genreCount = previousGenres.size;
+  } else {
+    const genreIndex = buildGenreIndex(games);
+    for (const [genreId, ids] of genreIndex) {
+      await writeFile(
+        path.join(dir, 'genre', `${genreId}.json`),
+        genreFileContent(version, ids),
+      );
+    }
+    genreCount = genreIndex.size;
+  }
+
   await writeFile(
     path.join(dir, 'recommend.json'),
     JSON.stringify(buildRecommend(games)),
@@ -1014,6 +1106,8 @@ async function writeDataset(
     // 系列归属条目数：客户端用来校验 collections.json 是否完整，
     // 避免 CDN 单文件缓存串车时把旧子集 / 快速快照落盘
     ...(typeof collectionsGames === 'number' ? { collectionsGames } : {}),
+    // 类型索引文件数：客户端据此判断可直接下载 genre/{id}.json
+    ...(genreCount > 0 ? { genres: genreCount } : {}),
   };
   await writeFile(path.join(dir, 'latest.json'), JSON.stringify(latest));
 
