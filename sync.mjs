@@ -138,12 +138,19 @@ async function igdb({ token, clientId }, endpoint, body) {
  * [limit] 为 0 时拉全量；快速段传 50000，只拉最新 5 万条，
  * 请求数降到 100 次。按 id 降序：新游戏优先。
  *
+ * 本世代条件与是否排除捆绑包 / MOD 都放在 IGDB 的 where 里，
+ * 不符合的直接不返回，减少翻页请求数。
+ *
  * [resumed] 是上一段已拉取的原始游戏数据，从最后一条 id 继续往下拉，
  * 不重复请求已经拿到的部分。
  */
 async function fetchGames(auth, limit = 0, resumed = []) {
   const games = [...resumed];
   let cursor = games.length ? games[games.length - 1].id : 0x7fffffff;
+  // 本世代条件与 isCurrentGenGame 等价：有本世代主机平台，
+  // 或有 PC 版且首发不早于 PC_MIN_YEAR。
+  const currentGenPlatforms = [...CURRENT_CONSOLE_PLATFORM_IDS].join(',');
+  const pcMinTimestamp = Date.UTC(PC_MIN_YEAR, 0, 1) / 1000;
   for (;;) {
     if (limit > 0 && games.length >= limit) break;
     const remaining = limit > 0 ? limit - games.length : PAGE_SIZE;
@@ -167,7 +174,12 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       'websites.url,websites.category,screenshots.image_id,',
       'collection.id,collection.name;',
       `where id < ${cursor} & cover != null & first_release_date != null `,
-      '& version_parent = null;',
+      '& version_parent = null ',
+      // 捆绑包（3）与 MOD（5）没有详情页价值，快照直接不收录；
+      // 其余衍生类型保留，供本体详情页按类型分组展示。
+      '& game_type != 3 & game_type != 5 ',
+      `& (platforms = (${currentGenPlatforms}) `,
+      `| (platforms = (${PC_PLATFORM_ID}) & first_release_date >= ${pcMinTimestamp}));`,
       'sort id desc;',
       `limit ${pageSize};`,
     ].join('');
