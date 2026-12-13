@@ -892,10 +892,89 @@ function releaseLabel(ts) {
 const CORE_GAME_TYPES = new Set([0, 8, 9, 10, 11]);
 
 /**
- * 类型索引：{ 类型 id: [游戏 id, ...] }，按热度从高到低。
+ * 类型索引里的筛选标记位，必须与客户端 `IgdbGenreFlag` 保持一致。
+ * 客户端据此在类型页即时过滤，并直接用完整索引算出精确数量。
+ */
+const GENRE_FLAG = {
+  unreleased: 1,
+  vr: 2,
+  online: 4,
+  multiplayer: 8,
+};
+
+/** VR 头显平台（与客户端 series_filter_flags 的判定一致） */
+const VR_PLATFORM_IDS = new Set([
+  162,
+  163,
+  165,
+  384,
+  385,
+  386,
+  387,
+  388,
+  390,
+  471,
+  472,
+]);
+
+/** 未发售：alpha / beta / 取消状态，或发行日期在未来（客户端 isUnreleased） */
+const UNRELEASED_STATUSES = new Set([1, 2, 6]);
+
+/** 多人：game_mode 2 多人 / 3 合作 / 5 MMO */
+const MULTIPLAYER_GAME_MODES = new Set([2, 3, 5]);
+
+/** 单个游戏的类型筛目标记 */
+function genreFlagsOf(game) {
+  let flags = 0;
+
+  const status = game.status;
+  const release = game.first_release_date;
+  if (
+    (typeof status === 'number' && UNRELEASED_STATUSES.has(status)) ||
+    (typeof release === 'number' && release * 1000 > Date.now())
+  ) {
+    flags |= GENRE_FLAG.unreleased;
+  }
+
+  const platforms = (game.platforms ?? [])
+    .map((item) => item?.id)
+    .filter((id) => typeof id === 'number');
+  const perspectives = (game.player_perspectives ?? [])
+    .map((item) => item?.id)
+    .filter((id) => typeof id === 'number');
+  if (
+    platforms.some((id) => VR_PLATFORM_IDS.has(id)) ||
+    perspectives.includes(7)
+  ) {
+    flags |= GENRE_FLAG.vr;
+  }
+
+  const modes = (game.game_modes ?? [])
+    .map((item) => item?.id)
+    .filter((id) => typeof id === 'number');
+  if (modes.some((id) => MULTIPLAYER_GAME_MODES.has(id))) {
+    flags |= GENRE_FLAG.multiplayer;
+  }
+
+  // 在线：onlinecoop / onlinemax > 1，或 MMO
+  const mp = (game.multiplayer_modes ?? [])[0];
+  if (
+    mp?.onlinecoop === true ||
+    (typeof mp?.onlinemax === 'number' && mp.onlinemax > 1) ||
+    modes.includes(5)
+  ) {
+    flags |= GENRE_FLAG.online;
+  }
+
+  return flags;
+}
+
+/**
+ * 类型索引：{ 类型 id: { ids, flags } }，按热度从高到低。
  *
  * 客户端类型页直接按页取 id，不再扫描 256 个 meta 分片；
  * 热度算法与客户端原有逻辑一致（评分人数 × 1000 + 评分）。
+ * flags 与 ids 等长，是预先算好的筛选标记，客户端据此即时过滤并精确计数。
  */
 function buildGenreIndex(games) {
   const pairs = new Map();
@@ -906,25 +985,32 @@ function buildGenreIndex(games) {
     const count = game.total_rating_count ?? 0;
     const rating = game.total_rating ?? game.aggregated_rating ?? 0;
     const hot = count * 1000 + Math.round(rating);
+    const flags = genreFlagsOf(game);
     for (const genre of game.genres) {
       const id = genre?.id;
       if (typeof id !== 'number') continue;
       let list = pairs.get(id);
       if (!list) pairs.set(id, (list = []));
-      list.push([game.id, hot]);
+      list.push([game.id, hot, flags]);
     }
   }
   const index = new Map();
   for (const [genreId, list] of pairs) {
     list.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
-    index.set(genreId, list.map((pair) => pair[0]));
+    index.set(genreId, {
+      ids: list.map((pair) => pair[0]),
+      flags: list.map((pair) => pair[2]),
+    });
   }
   return index;
 }
 
-/** 类型索引文件：{ v, ids }，客户端按版本校验，防止 CDN 串车 */
-function genreFileContent(version, ids) {
-  return JSON.stringify({ v: version, ids });
+/**
+ * 类型索引文件：{ v, ids, f }，客户端按版本校验，防止 CDN 串车。
+ * `f` 与 `ids` 按下标一一对应，是 [GENRE_FLAG] 的位掩码。
+ */
+function genreFileContent(version, ids, flags) {
+  return JSON.stringify({ v: version, ids, f: flags });
 }
 
 /** 把一份游戏列表写成一套完整快照 */
@@ -1043,10 +1129,10 @@ async function writeDataset(
   // 类型索引：每个类型一个文件，客户端类型页按页取 id
   const genreIndex = buildGenreIndex(games);
   let genreCount = 0;
-  for (const [genreId, ids] of genreIndex) {
+  for (const [genreId, entry] of genreIndex) {
     await writeFile(
       path.join(dir, 'genre', `${genreId}.json`),
-      genreFileContent(version, ids),
+      genreFileContent(version, entry.ids, entry.flags),
     );
   }
   genreCount = genreIndex.size;
