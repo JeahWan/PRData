@@ -165,7 +165,7 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       'multiplayer_modes.*,age_ratings.*,external_games.*,',
       'artworks.image_id,',
       'language_supports.language.name,',
-      'total_rating,aggregated_rating,total_rating_count,hypes,',
+      'total_rating,aggregated_rating,total_rating_count,metacritic,hypes,',
       'involved_companies.company.name,involved_companies.developer,',
       'involved_companies.publisher,keywords.name,themes.name,',
       'websites.url,websites.category,screenshots.image_id,',
@@ -440,8 +440,11 @@ function buildDetailEntry(game) {
   const site = (game.websites ?? []).find((item) => item?.category === 1)?.url;
   if (site) detail.web = site;
 
-  const rating = game.total_rating ?? game.aggregated_rating;
-  if (typeof rating === 'number' && rating > 0) detail.mc = Math.round(rating);
+  // Metacritic 官方分（IGDB game.metacritic），没有就不写；
+  // 不能拿 total_rating 冒充，否则客户端会把 IGDB 综合分标成 MC。
+  if (typeof game.metacritic === 'number' && game.metacritic > 0) {
+    detail.mc = game.metacritic;
+  }
 
   const tags = uniqueStrings(
     [
@@ -557,8 +560,8 @@ function buildRecommend(games) {
    * 卡片字段：[id, name, coverImageId, year, rating, 中文名,
    *           gameType, mc, releaseTs]
    *
-   * gameType / mc / releaseTs 固定占位，客户端按索引读取；
-   * mc 目前统一输出 0（rating 暂无可靠的 Metacritic 来源标记），
+   * rating 优先 Metacritic 官方分（IGDB game.metacritic），没有时退回 IGDB
+   * 综合分；mc = 1 表示 rating 来自 Metacritic，客户端据此展示 MC 标志。
    * releaseTs 是 first_release_date（秒），备受期待 / 新作发售用它展示具体日期。
    */
   const item = (game) => {
@@ -570,15 +573,19 @@ function buildRecommend(games) {
         6,
       ),
     );
+    const metacritic =
+      typeof game.metacritic === 'number' && game.metacritic > 0
+        ? game.metacritic
+        : null;
     return [
       game.id,
       game.name,
       game.cover?.image_id ?? null,
       year,
-      meta.s ?? null,
+      metacritic ?? meta.s ?? null,
       zhName,
       typeof game.game_type === 'number' ? game.game_type : 0,
-      0,
+      metacritic != null ? 1 : 0,
       typeof meta.r === 'number' ? meta.r : null,
     ];
   };
