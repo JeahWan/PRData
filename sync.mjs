@@ -1117,6 +1117,16 @@ async function writeDataset(
     );
   }
 
+  // 详情池 id 列表：客户端「随机掉落」直接从详情池抽取，不再全索引随机
+  // 抽后再逐片查详情（详情池只占索引约三成，会大量落空）
+  await writeFile(
+    path.join(dir, 'detail_ids.json'),
+    JSON.stringify({
+      v: version,
+      ids: detailTargets.map((game) => game.id),
+    }),
+  );
+
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
   const collectionsJson = buildCollections(games, collections);
