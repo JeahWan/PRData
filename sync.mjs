@@ -555,11 +555,13 @@ function buildRecommend(games) {
 
   /**
    * 卡片字段：[id, name, coverImageId, year, rating, 中文名,
-   *           gameType, mc, releaseTs]
+   *           gameType, mc, releaseTs, hypes, genreIds, platformIds]
    *
    * gameType / mc / releaseTs 固定占位，客户端按索引读取；
    * mc 目前统一输出 0（rating 暂无可靠的 Metacritic 来源标记），
-   * releaseTs 是 first_release_date（秒），备受期待 / 新作发售用它展示具体日期。
+   * releaseTs 是 first_release_date（秒），备受期待 / 新作发售用它展示具体日期；
+   * hypes 是 IGDB 期待数（备受期待按期待值排序），
+   * genreIds / platformIds 供「查看全部」列表展示类别与平台。
    */
   const item = (game) => {
     const meta = buildMetaEntry(game);
@@ -569,6 +571,15 @@ function buildRecommend(games) {
         (game.alternative_names ?? []).map((alias) => alias?.name),
         6,
       ),
+    );
+    const genreIds = [];
+    for (const genre of game.genres ?? []) {
+      if (typeof genre?.id === 'number' && !genreIds.includes(genre.id)) {
+        genreIds.push(genre.id);
+      }
+    }
+    const platformIds = platformIdsOf(game).filter(
+      (id) => !EXCLUDED_PLATFORM_IDS.has(id),
     );
     return [
       game.id,
@@ -580,6 +591,9 @@ function buildRecommend(games) {
       typeof game.game_type === 'number' ? game.game_type : 0,
       0,
       typeof meta.r === 'number' ? meta.r : null,
+      typeof game.hypes === 'number' ? game.hypes : 0,
+      genreIds,
+      platformIds,
     ];
   };
 
