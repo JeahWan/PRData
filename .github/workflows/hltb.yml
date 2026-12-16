@@ -1,0 +1,60 @@
+name: HLTB 静态快照同步
+
+# 每周日 UTC 14:00（北京时间 22:00）跑一次。
+# 单路每页 3 秒，全量约 4900 页，需要 4-5 小时；每 100 页把进度推到
+# hltb 分支，失败后重跑从断点继续。脚本源码在主仓库 tools/hltb_sync。
+on:
+  schedule:
+    - cron: '0 14 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: hltb-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: 检出 hltb 分支
+        uses: actions/checkout@v4
+        with:
+          ref: hltb
+          fetch-depth: 1
+          persist-credentials: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 安装 Playwright
+        run: |
+          set -euo pipefail
+          npm i playwright@1.66.0 --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: 抓取 HLTB 全量快照
+        run: |
+          set -euo pipefail
+          git config user.name "hltb-bot"
+          git config user.email "hltb-bot@users.noreply.github.com"
+          git fetch --depth 1 origin main
+          git show origin/main:hltb_sync.mjs > hltb_sync.mjs
+          node hltb_sync.mjs \
+            --out data/hltb.json \
+            --progress progress/pages.jsonl \
+            --interval 3000 \
+            --checkpoint 100 \
+            --push \
+            --branch hltb
+
+      - name: 刷新 CDN 缓存
+        run: |
+          set -euo pipefail
+          curl -s -o /dev/null -m 15 \
+            "https://purge.jsdelivr.net/gh/JeahWan/PRData@hltb/data/hltb.json" || true
