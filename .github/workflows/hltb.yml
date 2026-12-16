@@ -1,8 +1,9 @@
 name: HLTB 静态快照同步
 
 # 每周日 UTC 14:00（北京时间 22:00）跑一次。
-# 单路每页 3 秒，全量约 4900 页，需要 4-5 小时；每 100 页把进度推到
-# hltb 分支，失败后重跑从断点继续。脚本源码在主仓库 tools/hltb_sync。
+# 单路每页 3 秒，全量约 4900 页，需要 4-6 小时；每 100 页把进度推到
+# hltb 分支，失败 / 超时后由 resume job 自动触发下一次 run 从断点续抓。
+# 脚本源码在主仓库 tools/hltb_sync。
 on:
   schedule:
     - cron: '0 14 * * 0'
@@ -14,11 +15,14 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    outputs:
+      start_count: ${{ steps.start.outputs.count }}
 
     steps:
       - name: 检出 hltb 分支
@@ -27,6 +31,18 @@ jobs:
           ref: hltb
           fetch-depth: 1
           persist-credentials: true
+
+      - name: 记录初始进度
+        id: start
+        run: |
+          set -euo pipefail
+          if [ -f progress/pages.jsonl ]; then
+            count=$(wc -l < progress/pages.jsonl | tr -d ' ')
+          else
+            count=0
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "start progress pages: $count"
 
       - uses: actions/setup-node@v4
         with:
@@ -60,3 +76,37 @@ jobs:
             curl -s -o /dev/null -m 15 \
               "https://purge.jsdelivr.net/gh/JeahWan/PRData@hltb/$path" || true
           done
+
+  # 抓取超时 / 异常退出时自动续跑：只有本次确实推进了进度才重跑，
+  # 避免持续性错误（比如挑战机制变更）导致无限重试烧 Actions 额度。
+  resume:
+    needs: sync
+    if: failure()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出 hltb 分支
+        uses: actions/checkout@v4
+        with:
+          ref: hltb
+          fetch-depth: 1
+
+      - name: 有新增进度则自动触发续抓
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -f progress/pages.jsonl ]; then
+            cur=$(wc -l < progress/pages.jsonl | tr -d ' ')
+          else
+            cur=0
+          fi
+          start='${{ needs.sync.outputs.start_count }}'
+          start=${start:-0}
+          echo "progress: start=$start current=$cur"
+          if [ "$cur" -gt "$start" ]; then
+            gh workflow run hltb.yml --repo "${GITHUB_REPOSITORY}" --ref main
+            echo "已触发下一次续抓"
+          else
+            echo "本次没有新增进度，停止自动重跑"
+          fi
