@@ -102,8 +102,11 @@ jobs:
             cur=0
           fi
           start='${{ needs.sync.outputs.start_count }}'
-          start=${start:-0}
           echo "progress: start=$start current=$cur"
+          if [ -z "$start" ]; then
+            echo "未拿到初始进度，跳过自动重跑"
+            exit 0
+          fi
           if [ "$cur" -gt "$start" ]; then
             gh workflow run hltb.yml --repo "${GITHUB_REPOSITORY}" --ref main
             echo "已触发下一次续抓"
