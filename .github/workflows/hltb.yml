@@ -56,5 +56,7 @@ jobs:
       - name: 刷新 CDN 缓存
         run: |
           set -euo pipefail
-          curl -s -o /dev/null -m 15 \
-            "https://purge.jsdelivr.net/gh/JeahWan/PRData@hltb/data/hltb.json" || true
+          for path in data/hltb.json data/latest.json; do
+            curl -s -o /dev/null -m 15 \
+              "https://purge.jsdelivr.net/gh/JeahWan/PRData@hltb/$path" || true
+          done
