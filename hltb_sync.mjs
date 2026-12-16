@@ -325,6 +325,9 @@ async function main() {
   const tmpPath = `${outPath}.tmp`;
   fs.writeFileSync(tmpPath, payload);
   fs.renameSync(tmpPath, outPath);
+  // 版本文件：客户端只拉这个小文件比对版本，再决定是否下载完整快照
+  const latestPath = path.join(path.dirname(outPath), 'latest.json');
+  fs.writeFileSync(latestPath, JSON.stringify({ v: today, count: games.length }));
 
   log(`built ${OUT}: ${games.length} games, ${(payload.length / 1024 / 1024).toFixed(2)} MB`);
 
