@@ -15,6 +15,8 @@
  *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
  *   collections.json    系列归属（系列名 + gameId → collectionId），
  *                       客户端据此算「系列里还有哪些没玩过」
+ *   external.json       外部商店 id → gameId（Steam appid / PSN conceptId /
+ *                       Xbox ProductId），本地游戏优先按商店 id 匹配 IGDB
  *   recommend.json      热门 / 新作 / 高分 / 类型推荐
  *   dict.json           类型 / 平台字典
  *
@@ -890,6 +892,43 @@ function buildCollections(games, collections) {
   return { names, games: gamesToCollection };
 }
 
+/**
+ * 外部商店 id 索引：只收录能与本地平台 id 直接对应的来源。
+ * 1 Steam（appid）、36 PlayStation Store（conceptId）、
+ * 11 / 31 / 54 微软（Microsoft Store / Xbox 360 / Xbox ProductId）。
+ */
+const EXTERNAL_ID_SOURCES = new Set([1, 11, 31, 36, 54]);
+
+/** 生成 external.json：source → uid → gameId（同一 uid 多条时存数组） */
+function buildExternalIndex(games, version) {
+  const sources = {};
+  for (const game of games) {
+    if (typeof game?.id !== 'number') continue;
+    for (const item of game.external_games ?? []) {
+      const source = item?.external_game_source;
+      if (typeof source !== 'number' || !EXTERNAL_ID_SOURCES.has(source)) {
+        continue;
+      }
+      if (item.uid == null) continue;
+      const raw = String(item.uid).trim();
+      if (!raw) continue;
+      // 微软商店 uid 大小写不固定，统一大写；Steam / PSN 保持原样
+      const uid = source === 1 || source === 36 ? raw : raw.toUpperCase();
+      const bucket = (sources[String(source)] ||= {});
+      const existing = bucket[uid];
+      if (existing === undefined) {
+        bucket[uid] = game.id;
+      } else if (Array.isArray(existing)) {
+        if (!existing.includes(game.id)) existing.push(game.id);
+      } else if (existing !== game.id) {
+        // 原版 / 重制 / 复刻共用商店页时保留全部条目，客户端择优
+        bucket[uid] = [existing, game.id];
+      }
+    }
+  }
+  return { v: version, s: sources };
+}
+
 const hotScore = (game) =>
   (game.total_rating_count ?? 0) + (game.hypes ?? 0);
 
@@ -1143,6 +1182,13 @@ async function writeDataset(
 
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
+  // 外部商店 id 索引：本地游戏优先按 Steam appid / PSN conceptId /
+  // Xbox ProductId 精确匹配 IGDB，名称匹配只作兜底
+  await writeFile(
+    path.join(dir, 'external.json'),
+    JSON.stringify(buildExternalIndex(games, version)),
+  );
+
   const collectionsJson = buildCollections(games, collections);
   await writeFile(
     path.join(dir, 'collections.json'),
@@ -1174,6 +1220,8 @@ async function writeDataset(
     metaShards: META_SHARDS,
     detailShards: DETAIL_SHARDS,
     collections: true,
+    // 外部商店 id 索引文件是否存在（旧快照没有该文件）
+    external: true,
     // 系列归属条目数：客户端用来校验 collections.json 是否完整，
     // 避免 CDN 单文件缓存串车时把旧子集 / 快速快照落盘
     ...(typeof collectionsGames === 'number' ? { collectionsGames } : {}),
