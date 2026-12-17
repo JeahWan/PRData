@@ -4,8 +4,7 @@
  *
  * 用法：
  *   TWITCH_CLIENT_ID=xxx TWITCH_CLIENT_SECRET=xxx \
- *     node tools/igdb_sync/sync.mjs --out .igdb-out \
- *     --detail-limit 50000
+ *     node tools/igdb_sync/sync.mjs --out .igdb-out
  *
  * 产物（客户端只读这些静态文件，不直连 IGDB）：
  *   latest.json         版本信息，客户端先拉它判断是否需要更新
@@ -13,6 +12,7 @@
  *                       gameType 只在非本体（DLC / 重制 / 移植等）时追加
  *   meta/{0..255}.json  基础元数据，按 id % 256 分片
  *   detail/{0..63}.json 详情，按 id % 64 分片（简介、厂商、官网、标签）
+ *                       默认全量生成（detail-limit 0）；传正数只取最热门的 N 款
  *   collections.json    系列归属（系列名 + gameId → collectionId），
  *                       客户端据此算「系列里还有哪些没玩过」
  *   external.json       外部商店 id → gameId（Steam appid / PSN conceptId /
@@ -31,8 +31,8 @@
  * - IGDB 的列表接口一次能带出关联数据（summary、involved_companies、
  *   screenshots、websites），20 万款只需约 400 次请求，不存在 RAW G
  *   那种「详情要逐条拉、额度不够用」的问题。
- * - 真正的约束是产物体积，所以详情默认只对热度最高的 5 万款生成，
- *   其余游戏只有索引和基础元数据。
+ * - 详情默认全量生成（约 90MB），每款游戏都有简介 / 商店链接 / 分平台发售日；
+ *   需要压缩体积时可传 --detail-limit 限制为热度最高的 N 款。
  * - 输出按 id 取模分片，单文件控制在几 MB，避免 jsDelivr 单文件体积限制。
  */
 
@@ -46,7 +46,8 @@ const PAGE_SIZE = 500; // IGDB 单页上限
 const INDEX_SHARDS = 8;
 const META_SHARDS = 256;
 const DETAIL_SHARDS = 64;
-const DEFAULT_DETAIL_LIMIT = 50000;
+// 详情默认全量（0 表示不限制）；传正数只生成热度最高的 N 款
+const DEFAULT_DETAIL_LIMIT = 0;
 
 /** 默认全量；调试时可传 `--game-limit` 限量拉取（版本号仍按完整快照生成） */
 const DEFAULT_GAME_LIMIT = 0;
@@ -134,7 +135,7 @@ async function igdb({ token, clientId }, endpoint, body) {
 /**
  * 拉取游戏（按 id 游标翻页）。一次请求即带出详情字段。
  *
- * [limit] 为 0 时拉全量；快速段传 50000，只拉最新 5 万条，
+ * [limit] 为 0 时拉全量；调试时可传 50000 只拉最新 5 万条，
  * 请求数降到 100 次。按 id 降序：新游戏优先。
  *
  * 本世代条件与是否排除捆绑包 / MOD 都放在 IGDB 的 where 里，
@@ -419,6 +420,40 @@ function buildMetaEntry(game) {
   return meta;
 }
 
+// 详情里的外部商店：只保留 Steam / GOG / Epic / PlayStation / Xbox / Nintendo。
+// 提到模块级，避免每款游戏重复创建 Set / 数组 / 闭包。
+const DETAIL_STORE_SOURCES = new Set([
+  1, // Steam
+  5, // GOG
+  11, // Microsoft Store
+  26, // Epic Games Store
+  31, // Xbox 360 Marketplace
+  36, // PlayStation Store
+  54, // Xbox / Microsoft Store
+]);
+const DETAIL_STORE_HOSTS = [
+  'store.steampowered.com',
+  'gog.com',
+  'store.epicgames.com',
+  'store.playstation.com',
+  'microsoft.com',
+  'xbox.com',
+  'nintendo.com',
+  'nintendo.co.jp',
+];
+function isStoreLink(source, url) {
+  if (DETAIL_STORE_SOURCES.has(source)) return true;
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return DETAIL_STORE_HOSTS.some(
+      (item) => host === item || host.endsWith(`.${item}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** 详情：简介、开发 / 发行、官网、标签、截图 */
 function buildDetailEntry(game) {
   const detail = {};
@@ -505,38 +540,6 @@ function buildDetailEntry(game) {
   // 来源字段是 external_game_source，uid 有时是数字（Steam appid）；
   // 11 / 31 / 54 都是微软（Microsoft Store / Xbox 360 Marketplace / Xbox）。
   // Nintendo eShop 目前没有固定编号出现在快照里，按域名兜底。
-  const storeSources = new Set([
-    1, // Steam
-    5, // GOG
-    11, // Microsoft Store
-    26, // Epic Games Store
-    31, // Xbox 360 Marketplace
-    36, // PlayStation Store
-    54, // Xbox / Microsoft Store
-  ]);
-  const storeHosts = [
-    'store.steampowered.com',
-    'gog.com',
-    'store.epicgames.com',
-    'store.playstation.com',
-    'microsoft.com',
-    'xbox.com',
-    'nintendo.com',
-    'nintendo.co.jp',
-  ];
-  const isStoreLink = (source, url) => {
-    if (storeSources.has(source)) return true;
-    if (!url) return false;
-    try {
-      const host = new URL(url).hostname.toLowerCase();
-      return storeHosts.some(
-        (item) => host === item || host.endsWith(`.${item}`),
-      );
-    } catch {
-      return false;
-    }
-  };
-
   const externals = [];
   for (const item of game.external_games ?? []) {
     const source = item?.external_game_source;
@@ -849,7 +852,8 @@ async function fetchGameExtras(auth, gameIds) {
     if (typeof name !== 'string' || !CJK_RE.test(name)) return;
     let perGame = names.get(row.game);
     if (!perGame) names.set(row.game, (perGame = []));
-    if (!perGame.includes(name)) perGame.push(name);
+    // 每款最多保留 3 个不同中文名，收集阶段就截断，全量 16 万款时省内存
+    if (perGame.length < 3 && !perGame.includes(name)) perGame.push(name);
   });
 
   for (const [gameId, perGame] of dates) {
@@ -858,7 +862,7 @@ async function fetchGameExtras(auth, gameIds) {
       .slice(0, 12);
   }
   for (const [gameId, perGame] of names) {
-    entryOf(gameId).loc = perGame.slice(0, 3);
+    entryOf(gameId).loc = perGame;
   }
 
   return result;
@@ -1119,11 +1123,12 @@ async function writeDataset(
     }
   }
 
-  // 详情只对热度最高的 N 款生成，控制产物体积
+  // 详情默认全量生成；传正数 detailLimit 时只取热度最高的 N 款
   const detailShards = Array.from({ length: DETAIL_SHARDS }, () => ({}));
-  const detailTargets = [...games]
-    .sort((a, b) => hotScore(b) - hotScore(a))
-    .slice(0, detailLimit > 0 ? detailLimit : games.length);
+  const detailTargets =
+    detailLimit > 0 && detailLimit < games.length
+      ? [...games].sort((a, b) => hotScore(b) - hotScore(a)).slice(0, detailLimit)
+      : games;
 
   // 分平台发售日与本地化中文名要单独请求，只对详情池拉
   log(`拉取详情池的 release_dates / game_localizations（${detailTargets.length} 款）`);
@@ -1170,15 +1175,18 @@ async function writeDataset(
     );
   }
 
-  // 详情池 id 列表：客户端「随机掉落」直接从详情池抽取，不再全索引随机
-  // 抽后再逐片查详情（详情池只占索引约三成，会大量落空）
-  await writeFile(
-    path.join(dir, 'detail_ids.json'),
-    JSON.stringify({
-      v: version,
-      ids: detailTargets.map((game) => game.id),
-    }),
-  );
+  // 详情池 id 列表：客户端「随机掉落」直接从详情池抽取，避免在索引里
+  // 抽到没有详情的条目。全量详情时所有条目都有详情，不再写这份列表
+  //（客户端缺文件会退回全索引随机，省掉一次 1MB+ 下载）
+  if (detailTargets.length < games.length) {
+    await writeFile(
+      path.join(dir, 'detail_ids.json'),
+      JSON.stringify({
+        v: version,
+        ids: detailTargets.map((game) => game.id),
+      }),
+    );
+  }
 
   await writeFile(path.join(dir, 'dict.json'), JSON.stringify(dict));
 
