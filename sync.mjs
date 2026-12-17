@@ -781,7 +781,7 @@ function isCurrentGenGame(game) {
 /**
  * 批量拉详情池引用的独立端点数据：
  * - release_dates：分平台首发日期，每款游戏只留每个平台最早一条
- * - game_localizations：中文名（IGDB 用独立的本地化表，比 alternative_names 全）
+ * - game_localizations：中文名（只查 China 6 / Asia 7 地区）
  *
  * 两个端点都按 `game` 批量查询，200 款一批、id 游标翻页。
  * 返回 Map<gameId, {rd?, loc?}>，由 writeDataset 合并进 detail 分片。
@@ -797,14 +797,14 @@ async function fetchGameExtras(auth, gameIds) {
   };
 
   const CHUNK = 200;
-  const collect = async (endpoint, fields, onRow) => {
+  const collect = async (endpoint, fields, onRow, extraWhere = '') => {
     for (let i = 0; i < gameIds.length; i += CHUNK) {
       const ids = gameIds.slice(i, i + CHUNK).join(',');
       let cursor = 0;
       for (;;) {
         const body = [
           `fields ${fields};`,
-          `where game = (${ids}) & id > ${cursor};`,
+          `where game = (${ids}) & id > ${cursor}${extraWhere};`,
           'sort id asc;',
           `limit ${PAGE_SIZE};`,
         ].join('');
@@ -844,7 +844,8 @@ async function fetchGameExtras(auth, gameIds) {
     }
   });
 
-  // 中文名：只收含 CJK 的本地化名称，每款最多 3 个
+  // 中文名：只拉中文地区（China 6 / Asia 7），不收日文等其他地区的 CJK 名称；
+  // 每款最多 3 个
   const names = new Map();
   await collect('game_localizations', 'game,region,name', (row) => {
     if (!Number.isInteger(row?.game)) return;
@@ -854,7 +855,7 @@ async function fetchGameExtras(auth, gameIds) {
     if (!perGame) names.set(row.game, (perGame = []));
     // 每款最多保留 3 个不同中文名，收集阶段就截断，全量 16 万款时省内存
     if (perGame.length < 3 && !perGame.includes(name)) perGame.push(name);
-  });
+  }, ' & region = (6,7)');
 
   for (const [gameId, perGame] of dates) {
     entryOf(gameId).rd = [...perGame.entries()]
