@@ -198,6 +198,8 @@ async function main() {
                 Number(item?.comp_plus) || 0,
                 Number(item?.comp_100) || 0,
                 Number(item?.count_comp) || 0,
+                String(item?.profile_platform ?? '').trim(),
+                Number(item?.game_id) || 0,
               ]) ?? null,
           };
         } catch {
@@ -306,18 +308,25 @@ async function main() {
 
   // ---------- 生成输出 ----------
 
-  // 同名条目（不同平台 / DLC）保留 count_comp 最高的一条
-  const byName = new Map();
+  // 同名不同版本（如 1998 原版 / 2026 重制）各自保留一条，客户端按平台区分；
+  // 按 game_id 去重（旧进度文件没有 game_id 时退回 名称+平台）
+  const byKey = new Map();
   for (let p = 1; p <= pageTotal; p++) {
     const entries = done.get(p) || [];
     for (const e of entries) {
-      const [name, main, plus, comple, count] = e;
+      const [name, main, plus, comple, count, platform = '', id] = e;
       if (!name || !(main || plus || comple)) continue;
-      const prev = byName.get(name);
-      if (!prev || count > prev[4]) byName.set(name, e);
+      const key = id ? `id:${id}` : `${name}\u0000${platform}`;
+      const prev = byKey.get(key);
+      if (!prev || count > prev[4]) {
+        byKey.set(key, [name, main, plus, comple, count, platform]);
+      }
     }
   }
-  const games = [...byName.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const games = [...byKey.values()].sort((a, b) => {
+    if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+    return a[5] < b[5] ? -1 : a[5] > b[5] ? 1 : 0;
+  });
   const today = new Date().toISOString().slice(0, 10);
   const payload = JSON.stringify({ v: today, count: games.length, games });
   const outPath = path.resolve(OUT);
