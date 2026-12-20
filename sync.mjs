@@ -1038,12 +1038,13 @@ function genreFlagsOf(game) {
     flags |= GENRE_FLAG.multiplayer;
   }
 
-  // 在线：onlinecoop / onlinemax > 1，或 MMO
+  // 在线多人：只判断纯多人游戏（没有单人模式），带单人模式的游戏不算
   const mp = (game.multiplayer_modes ?? [])[0];
   if (
-    mp?.onlinecoop === true ||
-    (typeof mp?.onlinemax === 'number' && mp.onlinemax > 1) ||
-    modes.includes(5)
+    !modes.includes(1) &&
+    (mp?.onlinecoop === true ||
+      (typeof mp?.onlinemax === 'number' && mp.onlinemax > 1) ||
+      modes.includes(5))
   ) {
     flags |= GENRE_FLAG.online;
   }
