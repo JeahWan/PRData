@@ -934,6 +934,30 @@ function buildExternalIndex(games, version) {
   return { v: version, s: sources };
 }
 
+/**
+ * 厂商索引：{ v, m: { 厂商名小写: [游戏 id...] } }。
+ * 字段口径与 meta.d（开发商）/ detail.pub（发行商）一致：各取前 4 个。
+ * 客户端厂商页直接下载这份索引，不再扫描全量 meta / detail 分片。
+ */
+function buildCompanyIndex(games, version, field) {
+  const map = {};
+  for (const game of games) {
+    if (typeof game?.id !== 'number') continue;
+    const companies = game.involved_companies ?? [];
+    const names = uniqueStrings(
+      companies
+        .filter((item) => item?.[field])
+        .map((item) => item?.company?.name),
+      4,
+    );
+    for (const name of names) {
+      const key = name.toLowerCase();
+      (map[key] ||= []).push(game.id);
+    }
+  }
+  return { v: version, m: map };
+}
+
 const hotScore = (game) =>
   (game.total_rating_count ?? 0) + (game.hypes ?? 0);
 
@@ -1196,6 +1220,16 @@ async function writeDataset(
   await writeFile(
     path.join(dir, 'external.json'),
     JSON.stringify(buildExternalIndex(games, version)),
+  );
+
+  // 厂商索引：开发商 / 发行商分开，客户端按需下载并落盘缓存
+  await writeFile(
+    path.join(dir, 'companies_dev.json'),
+    JSON.stringify(buildCompanyIndex(games, version, 'developer')),
+  );
+  await writeFile(
+    path.join(dir, 'companies_pub.json'),
+    JSON.stringify(buildCompanyIndex(games, version, 'publisher')),
   );
 
   const collectionsJson = buildCollections(games, collections);
