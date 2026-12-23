@@ -41,24 +41,12 @@ const FEEDS = [
     url: 'https://blog.zh-hant.playstation.com/feed/',
   },
   {
-    source: '巴哈姆特 GNN',
-    url: 'https://gnn.gamer.com.tw/rss.php',
-  },
-  {
     source: '4Gamers',
     url: 'https://www.4gamers.com.tw/rss',
   },
   {
     source: 'unwire.hk 游戏',
     url: 'https://unwire.hk/game/feed/',
-  },
-  {
-    source: 'Xbox Wire 繁中',
-    url: 'https://news.xbox.com/zh-hant/feed/',
-  },
-  {
-    source: '游戏大观 GameLook',
-    url: 'https://www.gamelook.com.cn/feed',
   },
   {
     // 游民星空没有可用的官方 RSS（/rss/ 返回 403），使用公开的列表 JSONP 接口
