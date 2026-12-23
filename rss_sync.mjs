@@ -154,6 +154,16 @@ function resolveUrl(raw, base) {
   }
 }
 
+/** 资讯站图片 CDN 都支持 HTTPS，统一升级避免 iOS ATS / 明文加载失败 */
+function secureUrl(url) {
+  return url.startsWith('http://') ? `https://${url.slice(7)}` : url;
+}
+
+function resolveImageUrl(raw, base) {
+  const url = resolveUrl(raw, base);
+  return url ? secureUrl(url) : '';
+}
+
 /** 从 HTML 片段里提取首张内容图 */
 function firstImageInHtml(html, base) {
   if (!html) return '';
@@ -162,7 +172,7 @@ function firstImageInHtml(html, base) {
     const tag = match[0];
     const src = tagAttr(tag, 'src') || tagAttr(tag, 'data-src');
     if (!src || src.startsWith('data:')) continue;
-    const resolved = resolveUrl(src, base);
+    const resolved = resolveImageUrl(src, base);
     if (!resolved) continue;
     // 过滤常见的 1x1 统计 / 占位图
     if (/(pixel|spacer|blank|1x1|tracking)/i.test(resolved)) continue;
@@ -174,13 +184,13 @@ function firstImageInHtml(html, base) {
 function extractImage(block, contentEncoded, description, base) {
   const thumb = tagContent(block, 'thumb');
   if (thumb) {
-    const url = resolveUrl(thumb, base);
+    const url = resolveImageUrl(thumb, base);
     if (url) return url;
   }
   const enclosure = firstTag(block, 'enclosure');
   if (enclosure) {
     const type = tagAttr(enclosure, 'type');
-    const url = resolveUrl(tagAttr(enclosure, 'url'), base);
+    const url = resolveImageUrl(tagAttr(enclosure, 'url'), base);
     if (
       url &&
       (!type || type.startsWith('image/') || /\.(jpe?g|png|webp|gif)(\?|$)/i.test(url))
@@ -190,12 +200,12 @@ function extractImage(block, contentEncoded, description, base) {
   }
   const mediaContent = firstTag(block, 'media:content');
   if (mediaContent) {
-    const url = resolveUrl(tagAttr(mediaContent, 'url'), base);
+    const url = resolveImageUrl(tagAttr(mediaContent, 'url'), base);
     if (url) return url;
   }
   const mediaThumb = firstTag(block, 'media:thumbnail');
   if (mediaThumb) {
-    const url = resolveUrl(tagAttr(mediaThumb, 'url'), base);
+    const url = resolveImageUrl(tagAttr(mediaThumb, 'url'), base);
     if (url) return url;
   }
   return (
@@ -363,12 +373,16 @@ function isSameItem(a, b) {
 async function main() {
   const previous = await readPrevious();
   const previousItems = Array.isArray(previous?.items) ? previous.items : [];
+  const previousSnapshot = JSON.stringify(previousItems);
   const byKey = new Map();
   for (const item of previousItems) {
     if (!item || typeof item.link !== 'string' || !item.link) continue;
+    // 旧快照里的 HTTP 图片地址一并升级为 HTTPS
+    if (typeof item.image === 'string' && item.image) {
+      item.image = secureUrl(item.image);
+    }
     byKey.set(linkKey(item.link), item);
   }
-  const previousSnapshot = JSON.stringify(previousItems);
 
   const results = await Promise.allSettled(FEEDS.map((feed) => fetchFeed(feed)));
   let succeeded = 0;
