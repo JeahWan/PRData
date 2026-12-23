@@ -11,7 +11,9 @@
  *   node tools/rss_sync/sync.mjs --out data/rss.json
  */
 
+import dnsPromises from 'node:dns/promises';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import https from 'node:https';
 import path from 'node:path';
 
 /** 已验证可用的公开 RSS 源（中文游戏资讯） */
@@ -335,6 +337,106 @@ function parseRssItems(xml, feed) {
   return items;
 }
 
+/** 展开 error 及其 cause 链，便于看清 undici / 网络层的真实失败原因 */
+function describeError(error, depth = 0) {
+  if (!error || depth > 4) return '';
+  const message = error.code
+    ? `${error.code} ${error.message ?? ''}`.trim()
+    : `${error.message ?? error}`;
+  const cause = error.cause ? describeError(error.cause, depth + 1) : '';
+  return cause ? `${message} <- ${cause}` : message;
+}
+
+const GAMERSKY_HOST = 'db2.gamersky.com';
+
+/** DNS 全挂时的兜底 IP（腾讯云海外节点，GitHub Actions 可直连） */
+const GAMERSKY_FALLBACK_IPS = ['101.32.182.149', '101.71.99.247'];
+
+let gamerskyIpsCache = null;
+
+/**
+ * 游民接口按来源地区返回不同 IP，系统 DNS 可能拿到海外不可达的国内节点。
+ * 同时问本地 DNS、1.1.1.1、8.8.8.8，公共 DNS（海外节点）优先，兜底 IP 最后。
+ */
+async function resolveGamerskyIps() {
+  if (gamerskyIpsCache) return gamerskyIpsCache;
+  const ips = new Set();
+  const add = (list) => {
+    for (const ip of list ?? []) {
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) ips.add(ip);
+    }
+  };
+  for (const servers of [['1.1.1.1'], ['8.8.8.8']]) {
+    const resolver = new dnsPromises.Resolver();
+    resolver.setServers(servers);
+    try {
+      add(await resolver.resolve4(GAMERSKY_HOST));
+    } catch {
+      // 单个解析器失败不影响其他来源
+    }
+  }
+  try {
+    add(await dnsPromises.resolve4(GAMERSKY_HOST));
+  } catch {
+    // 忽略，后面有兜底 IP
+  }
+  add(GAMERSKY_FALLBACK_IPS);
+  gamerskyIpsCache = [...ips];
+  return gamerskyIpsCache;
+}
+
+/** 按指定 IP 发起 HTTPS GET，SNI 与证书校验仍使用域名 */
+function getTextViaIp(url, ip) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const req = https.request(
+      {
+        host: ip,
+        port: 443,
+        servername: target.hostname,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        headers: {
+          'User-Agent': USER_AGENT,
+          Referer: 'about:blank',
+          Accept: '*/*',
+          Host: target.host,
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode} @${ip}`));
+          return;
+        }
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          text += chunk;
+        });
+        res.on('end', () => resolve(text));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/** 逐个候选 IP 尝试，返回第一个成功的响应文本 */
+async function fetchGamerskyList(endpoint) {
+  const ips = await resolveGamerskyIps();
+  let lastError;
+  for (const ip of ips) {
+    try {
+      return await getTextViaIp(endpoint, ip);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error('没有可用的解析 IP');
+}
+
 /** 游民星空：列表接口返回 JSONP，body 是新闻条目 HTML 列表 */
 async function fetchGamersky(feed) {
   let lastError;
@@ -348,19 +450,10 @@ async function fetchGamersky(feed) {
       page: 1,
     }),
   });
-  const endpoint = `https://db2.gamersky.com/LabelJsonpAjax.aspx?${query}`;
+  const endpoint = `https://${GAMERSKY_HOST}/LabelJsonpAjax.aspx?${query}`;
   for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
     try {
-      const res = await fetch(endpoint, {
-        headers: {
-          'User-Agent': USER_AGENT,
-          Referer: 'about:blank',
-          Accept: '*/*',
-        },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
+      const text = await fetchGamerskyList(endpoint);
       const jsonText = text.match(/\(([\s\S]+)\);/)?.[1];
       if (!jsonText) throw new Error('列表接口返回格式异常');
       const body = JSON.parse(jsonText).body;
@@ -478,7 +571,7 @@ async function main() {
   results.forEach((result, index) => {
     const feed = FEEDS[index];
     if (result.status === 'rejected') {
-      log(`${feed.source} 抓取失败：${result.reason?.message ?? result.reason}`);
+      log(`${feed.source} 抓取失败：${describeError(result.reason)}`);
       return;
     }
     succeeded++;
