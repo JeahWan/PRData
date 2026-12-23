@@ -25,8 +25,6 @@ const FEEDS = [
   {
     source: '游研社',
     url: 'https://www.yystv.cn/rss/feed',
-    // 游研社文章页有防爬盾，正文直接从 RSS 的完整描述里保留
-    includeContent: true,
   },
   {
     source: '机核',
@@ -60,7 +58,8 @@ const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_MAX_ITEMS = 500;
 const REQUEST_TIMEOUT_MS = 20000;
 const MAX_RETRY = 2;
-const MAX_CONTENT_LENGTH = 30000;
+/** 快照只保存纯文本摘要，不保存正文全文（避免公开仓库转载受版权保护的作品） */
+const MAX_SUMMARY_LENGTH = 120;
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 PlayerRoadRssBot/1.0';
@@ -128,6 +127,23 @@ function plainText(raw) {
   return decodeEntities(stripTags(unwrapCdata(raw)))
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** 摘要：去掉 HTML 标签后按字符截断，避免拆开 emoji 代理对 */
+function summarize(raw) {
+  const text = plainText(raw);
+  if (!text) return '';
+  const chars = Array.from(text);
+  if (chars.length <= MAX_SUMMARY_LENGTH) return text;
+  return `${chars.slice(0, MAX_SUMMARY_LENGTH).join('')}…`;
+}
+
+/** 过滤游民星空 App 页面的喜加一文章（不是新闻正文页） */
+function isBlockedGamerskyLink(link) {
+  return (
+    /app\.gamersky\.com\/oth\/versionupgrade/i.test(link) ||
+    /[?&]gsAppPageName=xiJiaYi/i.test(link)
+  );
 }
 
 /** 读取 XML 标签内容（首个匹配） */
@@ -314,23 +330,15 @@ function parseRssItems(xml, feed) {
     const timestamp = Date.parse(dateText);
     if (!Number.isFinite(timestamp)) continue;
 
+    const summary = summarize(description || contentEncoded);
     const item = {
       title,
       link: finalLink,
       source: feed.source,
       image: extractImage(block, contentEncoded, description, feed.url),
       publishedAt: Math.floor(timestamp / 1000),
+      ...(summary ? { summary } : {}),
     };
-    if (feed.includeContent) {
-      const content = contentEncoded || description;
-      if (content) {
-        const clipped =
-          content.length > MAX_CONTENT_LENGTH
-            ? content.slice(0, MAX_CONTENT_LENGTH)
-            : content;
-        item.content = clipped;
-      }
-    }
     if (feed.filter && !feed.filter(item)) continue;
     items.push(item);
   }
@@ -466,6 +474,7 @@ async function fetchGamersky(feed) {
         );
         if (!linkMatch) continue;
         const link = normalizeArticleLink(linkMatch[1], feed.url);
+        if (isBlockedGamerskyLink(link)) continue;
         const title = plainText(linkMatch[2]);
         const timeTag = block.match(/<div[^>]*class="time"[^>]*>([\s\S]*?)<\/div>/i);
         if (!link || !title || !timeTag) continue;
@@ -558,6 +567,9 @@ async function main() {
   const byKey = new Map();
   for (const item of previousItems) {
     if (!item || typeof item.link !== 'string' || !item.link) continue;
+    // 清理旧快照残留的游研社正文全文（只保留标题、链接、摘要、封面等）
+    if ('content' in item) delete item.content;
+    if (isBlockedGamerskyLink(item.link)) continue;
     // 旧快照里的 HTTP 图片地址一并升级为 HTTPS
     if (typeof item.image === 'string' && item.image) {
       item.image = secureUrl(item.image);
@@ -577,6 +589,7 @@ async function main() {
     succeeded++;
     fetchedCount += result.value.length;
     for (const item of result.value) {
+      if (isBlockedGamerskyLink(item.link)) continue;
       byKey.set(linkKey(item.link), item);
     }
     log(`${feed.source} ${result.value.length} 条`);
