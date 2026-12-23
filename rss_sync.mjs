@@ -598,6 +598,14 @@ async function main() {
       a.source.localeCompare(b.source, 'zh') ||
       a.title.localeCompare(b.title, 'zh'),
   );
+  // 同一来源同一时间发布同标题的文章视为重复（如游民星空同文双链），只保留先出现的一条
+  const seenTitles = new Set();
+  items = items.filter((item) => {
+    const key = `${item.source}\n${item.title}\n${item.publishedAt}`;
+    if (seenTitles.has(key)) return false;
+    seenTitles.add(key);
+    return true;
+  });
   if (items.length > maxItems) {
     items = items.slice(0, maxItems);
   }
