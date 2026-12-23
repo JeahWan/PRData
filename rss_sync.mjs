@@ -138,9 +138,12 @@ function summarize(raw) {
   return `${chars.slice(0, MAX_SUMMARY_LENGTH).join('')}…`;
 }
 
-/** 过滤游民星空 App 页面的喜加一文章（不是新闻正文页） */
-function isBlockedGamerskyLink(link) {
+/** 过滤游民星空的喜加一文章（标题含关键字，或 App 页面重定向链接） */
+function isBlockedGamerskyItem(item) {
+  const link = item?.link ?? '';
+  const title = item?.title ?? '';
   return (
+    /喜加一/.test(title) ||
     /app\.gamersky\.com\/oth\/versionupgrade/i.test(link) ||
     /[?&]gsAppPageName=xiJiaYi/i.test(link)
   );
@@ -474,8 +477,8 @@ async function fetchGamersky(feed) {
         );
         if (!linkMatch) continue;
         const link = normalizeArticleLink(linkMatch[1], feed.url);
-        if (isBlockedGamerskyLink(link)) continue;
         const title = plainText(linkMatch[2]);
+        if (isBlockedGamerskyItem({ link, title })) continue;
         const timeTag = block.match(/<div[^>]*class="time"[^>]*>([\s\S]*?)<\/div>/i);
         if (!link || !title || !timeTag) continue;
         // 列表时间按北京时间展示：2026-12-23 20:12
@@ -569,7 +572,7 @@ async function main() {
     if (!item || typeof item.link !== 'string' || !item.link) continue;
     // 清理旧快照残留的游研社正文全文（只保留标题、链接、摘要、封面等）
     if ('content' in item) delete item.content;
-    if (isBlockedGamerskyLink(item.link)) continue;
+    if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
     // 旧快照里的 HTTP 图片地址一并升级为 HTTPS
     if (typeof item.image === 'string' && item.image) {
       item.image = secureUrl(item.image);
@@ -589,7 +592,7 @@ async function main() {
     succeeded++;
     fetchedCount += result.value.length;
     for (const item of result.value) {
-      if (isBlockedGamerskyLink(item.link)) continue;
+      if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
       byKey.set(linkKey(item.link), item);
     }
     log(`${feed.source} ${result.value.length} 条`);
