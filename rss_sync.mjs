@@ -1,0 +1,441 @@
+#!/usr/bin/env node
+/**
+ * 中文游戏资讯 RSS 快照生成脚本。
+ *
+ * 每小时抓取一次公开 RSS，与上一版快照合并、去重、按发布时间倒序，
+ * 保留最近 7 天、最多 500 条，写到 PRData 的 `rss` 分支：
+ *   data/rss.json         完整资讯列表
+ *   data/rss_latest.json  版本号（客户端先读它判断是否需要更新）
+ *
+ * 用法：
+ *   node tools/rss_sync/sync.mjs --out data/rss.json
+ */
+
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+/** 已验证可用的公开 RSS 源（中文游戏资讯） */
+const FEEDS = [
+  {
+    source: 'IGN中国',
+    url: 'https://www.ign.com.cn/rss',
+  },
+  {
+    source: '游研社',
+    url: 'https://www.yystv.cn/rss/feed',
+  },
+  {
+    source: '机核',
+    url: 'https://www.gcores.com/rss',
+    // 机核 RSS 混有播客节目，资讯流只保留文章
+    filter: (item) => !item.link.includes('/radios/'),
+  },
+  {
+    source: '触乐',
+    url: 'https://www.chuapp.com/feed',
+  },
+  {
+    source: '游戏茶馆',
+    url: 'https://www.youxichaguan.com/feed',
+  },
+];
+
+/** 快照最多保留最近 7 天 */
+const DEFAULT_RETENTION_DAYS = 7;
+/** 快照最多保留 500 条，控制 JSON 体积与首屏下载耗时 */
+const DEFAULT_MAX_ITEMS = 500;
+const REQUEST_TIMEOUT_MS = 20000;
+const MAX_RETRY = 2;
+const USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 PlayerRoadRssBot/1.0';
+
+const args = process.argv.slice(2);
+
+function argValue(name, fallback) {
+  const index = args.indexOf(name);
+  return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
+}
+
+const outFile = path.resolve(argValue('--out', 'data/rss.json'));
+const latestFile = path.join(path.dirname(outFile), 'rss_latest.json');
+const retentionDays = Number(
+  argValue('--retention-days', String(DEFAULT_RETENTION_DAYS)),
+);
+const maxItems = Number(argValue('--max-items', String(DEFAULT_MAX_ITEMS)));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function log(...parts) {
+  console.log(`[rss] ${parts.join(' ')}`);
+}
+
+// ---------------------------------------------------------------------------
+// RSS / Atom 解析（无第三方依赖）
+// ---------------------------------------------------------------------------
+
+function decodeEntities(text) {
+  if (!text) return '';
+  return text
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      try {
+        return String.fromCodePoint(parseInt(hex, 16));
+      } catch {
+        return '';
+      }
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      try {
+        return String.fromCodePoint(Number(dec));
+      } catch {
+        return '';
+      }
+    })
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function unwrapCdata(raw) {
+  if (!raw) return '';
+  return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+}
+
+function stripTags(html) {
+  return html.replace(/<[^>]*>/g, ' ');
+}
+
+function plainText(raw) {
+  if (!raw) return '';
+  return decodeEntities(stripTags(unwrapCdata(raw)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 读取 XML 标签内容（首个匹配） */
+function tagContent(block, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = block.match(
+    new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'i'),
+  );
+  if (!match) return '';
+  return decodeEntities(unwrapCdata(match[1])).trim();
+}
+
+/** 读取 XML 标签属性 */
+function tagAttr(tagText, name) {
+  if (!tagText) return '';
+  const match = tagText.match(
+    new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'),
+  );
+  if (!match) return '';
+  return decodeEntities(match[1] ?? match[2] ?? '').trim();
+}
+
+/** 找出块里首个完整标签（用于读取 enclosure / media 等自闭合标签属性） */
+function firstTag(block, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = block.match(new RegExp(`<${escaped}\\b[^>]*>`, 'i'));
+  return match ? match[0] : '';
+}
+
+function resolveUrl(raw, base) {
+  if (!raw) return '';
+  let value = decodeEntities(raw).trim();
+  if (!value || value.startsWith('data:')) return '';
+  if (value.startsWith('//')) value = `https:${value}`;
+  try {
+    return new URL(value, base).toString();
+  } catch {
+    return '';
+  }
+}
+
+/** 从 HTML 片段里提取首张内容图 */
+function firstImageInHtml(html, base) {
+  if (!html) return '';
+  const matches = html.matchAll(/<img\b[^>]*>/gi);
+  for (const match of matches) {
+    const tag = match[0];
+    const src = tagAttr(tag, 'src') || tagAttr(tag, 'data-src');
+    if (!src || src.startsWith('data:')) continue;
+    const resolved = resolveUrl(src, base);
+    if (!resolved) continue;
+    // 过滤常见的 1x1 统计 / 占位图
+    if (/(pixel|spacer|blank|1x1|tracking)/i.test(resolved)) continue;
+    return resolved;
+  }
+  return '';
+}
+
+function extractImage(block, contentEncoded, description, base) {
+  const thumb = tagContent(block, 'thumb');
+  if (thumb) {
+    const url = resolveUrl(thumb, base);
+    if (url) return url;
+  }
+  const enclosure = firstTag(block, 'enclosure');
+  if (enclosure) {
+    const type = tagAttr(enclosure, 'type');
+    const url = resolveUrl(tagAttr(enclosure, 'url'), base);
+    if (
+      url &&
+      (!type || type.startsWith('image/') || /\.(jpe?g|png|webp|gif)(\?|$)/i.test(url))
+    ) {
+      return url;
+    }
+  }
+  const mediaContent = firstTag(block, 'media:content');
+  if (mediaContent) {
+    const url = resolveUrl(tagAttr(mediaContent, 'url'), base);
+    if (url) return url;
+  }
+  const mediaThumb = firstTag(block, 'media:thumbnail');
+  if (mediaThumb) {
+    const url = resolveUrl(tagAttr(mediaThumb, 'url'), base);
+    if (url) return url;
+  }
+  return (
+    firstImageInHtml(contentEncoded, base) ||
+    firstImageInHtml(description, base) ||
+    ''
+  );
+}
+
+/** 同一来源站且 RSS 走 HTTPS 时，把文章链接的 http 升级成 https */
+function normalizeArticleLink(link, feedUrl) {
+  const resolved = resolveUrl(link, feedUrl);
+  if (!resolved) return '';
+  try {
+    const url = new URL(resolved);
+    const feed = new URL(feedUrl);
+    if (url.protocol === 'http:' && feed.protocol === 'https:' && url.host === feed.host) {
+      url.protocol = 'https:';
+    }
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return resolved;
+  }
+}
+
+/** 去重键：忽略 http / https、协议尾斜杠与常见跟踪参数 */
+function linkKey(link) {
+  try {
+    const url = new URL(link);
+    url.hash = '';
+    for (const key of [...url.searchParams.keys()]) {
+      if (key.startsWith('utm_') || key === 'from' || key === 'spm') {
+        url.searchParams.delete(key);
+      }
+    }
+    let value = url.toString();
+    if (value.startsWith('http://')) value = `https://${value.slice(7)}`;
+    return value.replace(/\/$/, '');
+  } catch {
+    return link;
+  }
+}
+
+function parseRssItems(xml, feed) {
+  const items = [];
+  const blocks = [
+    ...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi),
+  ].map((match) => match[1]);
+  const isAtom = blocks.length === 0;
+  const atomBlocks = isAtom
+    ? [...xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)].map(
+        (match) => match[1],
+      )
+    : [];
+
+  for (const block of isAtom ? atomBlocks : blocks) {
+    let link = '';
+    if (isAtom) {
+      for (const match of block.matchAll(/<link\b[^>]*>/gi)) {
+        const href = tagAttr(match[0], 'href');
+        const rel = tagAttr(match[0], 'rel');
+        if (href && (!rel || rel === 'alternate')) {
+          link = href;
+          break;
+        }
+      }
+      if (!link) link = tagContent(block, 'id');
+    } else {
+      link = tagContent(block, 'link') || tagContent(block, 'guid');
+    }
+
+    const finalLink = normalizeArticleLink(link, feed.url);
+    if (!finalLink) continue;
+
+    const rawTitle = isAtom
+      ? tagContent(block, 'title')
+      : tagContent(block, 'title');
+    const title = plainText(rawTitle);
+    if (!title) continue;
+
+    const contentEncoded = tagContent(block, 'content:encoded');
+    const description = isAtom
+      ? tagContent(block, 'summary') || tagContent(block, 'content')
+      : tagContent(block, 'description');
+    const dateText =
+      tagContent(block, 'pubDate') ||
+      tagContent(block, 'dc:date') ||
+      tagContent(block, 'published') ||
+      tagContent(block, 'updated');
+    const timestamp = Date.parse(dateText);
+    if (!Number.isFinite(timestamp)) continue;
+
+    const item = {
+      title,
+      link: finalLink,
+      source: feed.source,
+      image: extractImage(block, contentEncoded, description, feed.url),
+      publishedAt: Math.floor(timestamp / 1000),
+    };
+    if (feed.filter && !feed.filter(item)) continue;
+    items.push(item);
+  }
+  return items;
+}
+
+async function fetchFeed(feed) {
+  let lastError;
+  for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
+    try {
+      const res = await fetch(feed.url, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'application/rss+xml, application/xml, text/xml, */*',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const text = await res.text();
+      const items = parseRssItems(text, feed);
+      if (items.length === 0) {
+        throw new Error('未解析到任何条目');
+      }
+      return items;
+    } catch (error) {
+      lastError = error;
+      if (attempt < MAX_RETRY) {
+        await sleep(800 * (attempt + 1));
+      }
+    }
+  }
+  throw lastError ?? new Error('抓取失败');
+}
+
+// ---------------------------------------------------------------------------
+// 合并与输出
+// ---------------------------------------------------------------------------
+
+async function readPrevious() {
+  try {
+    const text = await readFile(outFile, 'utf8');
+    const data = JSON.parse(text);
+    if (!data || !Array.isArray(data.items)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function isSameItem(a, b) {
+  return (
+    a &&
+    b &&
+    a.title === b.title &&
+    a.link === b.link &&
+    a.source === b.source &&
+    a.image === b.image &&
+    a.publishedAt === b.publishedAt
+  );
+}
+
+async function main() {
+  const previous = await readPrevious();
+  const previousItems = Array.isArray(previous?.items) ? previous.items : [];
+  const byKey = new Map();
+  for (const item of previousItems) {
+    if (!item || typeof item.link !== 'string' || !item.link) continue;
+    byKey.set(linkKey(item.link), item);
+  }
+  const previousSnapshot = JSON.stringify(previousItems);
+
+  const results = await Promise.allSettled(FEEDS.map((feed) => fetchFeed(feed)));
+  let succeeded = 0;
+  let fetchedCount = 0;
+  results.forEach((result, index) => {
+    const feed = FEEDS[index];
+    if (result.status === 'rejected') {
+      log(`${feed.source} 抓取失败：${result.reason?.message ?? result.reason}`);
+      return;
+    }
+    succeeded++;
+    fetchedCount += result.value.length;
+    for (const item of result.value) {
+      byKey.set(linkKey(item.link), item);
+    }
+    log(`${feed.source} ${result.value.length} 条`);
+  });
+
+  if (succeeded === 0) {
+    throw new Error('全部 RSS 源抓取失败，保留上一版快照');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff = nowSec - retentionDays * 24 * 60 * 60;
+  let items = [...byKey.values()].filter(
+    (item) =>
+      typeof item.publishedAt === 'number' && item.publishedAt >= cutoff,
+  );
+  items.sort(
+    (a, b) =>
+      b.publishedAt - a.publishedAt ||
+      a.source.localeCompare(b.source, 'zh') ||
+      a.title.localeCompare(b.title, 'zh'),
+  );
+  if (items.length > maxItems) {
+    items = items.slice(0, maxItems);
+  }
+
+  const changed =
+    previousSnapshot !== JSON.stringify(items) ||
+    !previous?.v ||
+    !Array.isArray(previous?.items);
+  const version = changed ? new Date().toISOString() : previous.v;
+  const updatedAt = changed ? nowSec : (previous.updatedAt ?? nowSec);
+  const payload = {
+    v: version,
+    updatedAt,
+    count: items.length,
+    items,
+  };
+  const latestPayload = {
+    v: version,
+    updatedAt,
+    count: items.length,
+  };
+
+  await mkdir(path.dirname(outFile), { recursive: true });
+  await writeFile(outFile, JSON.stringify(payload));
+  await writeFile(latestFile, JSON.stringify(latestPayload));
+
+  log(
+    `${changed ? '已更新' : '无变化'}：抓取 ${fetchedCount} 条，现有 ${items.length} 条，` +
+      `版本 ${version}`,
+  );
+}
+
+main().catch((error) => {
+  console.error(`[rss] ${error?.stack ?? error}`);
+  process.exitCode = 1;
+});
