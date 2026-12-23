@@ -54,6 +54,29 @@ const FEEDS = [
     url: 'https://www.gamersky.com/news/',
     fetcher: fetchGamersky,
   },
+  // 外文源（英文）：客户端会自动调用系统翻译成中文
+  {
+    source: 'PlayStation Blog US',
+    url: 'https://blog.playstation.com/feed/',
+    limit: 10,
+  },
+  {
+    source: 'Automaton Media',
+    url: 'https://automaton-media.com/en/feed/',
+    limit: 10,
+  },
+  {
+    source: 'PlayStation LifeStyle',
+    url: 'https://www.playstationlifestyle.net/feed/',
+    limit: 8,
+  },
+  {
+    // RSS 本身不带封面，缺少图片时从文章页 og:image 补
+    source: 'Gamereactor EU',
+    url: 'https://www.gamereactor.eu/feed/',
+    limit: 8,
+    fetchImageFromPage: true,
+  },
 ];
 
 /** 当前仍在抓取的来源（移除来源后旧快照条目一并清掉） */
@@ -511,6 +534,36 @@ async function fetchGamersky(feed) {
   throw lastError ?? new Error('抓取失败');
 }
 
+/** 抓文章页取 og:image / twitter:image（只取封面元数据，不保存正文） */
+async function fetchPageCover(url) {
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) return '';
+    const html = await res.text();
+    const patterns = [
+      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+    ];
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match?.[1]) {
+        const image = resolveImageUrl(match[1], url);
+        if (image) return image;
+      }
+    }
+  } catch {
+    // 补图失败不影响条目本身
+  }
+  return '';
+}
+
 async function fetchFeed(feed) {
   if (feed.fetcher) return feed.fetcher(feed);
   let lastError;
@@ -528,9 +581,14 @@ async function fetchFeed(feed) {
         throw new Error(`HTTP ${res.status}`);
       }
       const text = await res.text();
-      const items = parseRssItems(text, feed);
+      let items = parseRssItems(text, feed);
       if (items.length === 0) {
         throw new Error('未解析到任何条目');
+      }
+      if (feed.limit && items.length > feed.limit) {
+        items = [...items]
+          .sort((a, b) => b.publishedAt - a.publishedAt)
+          .slice(0, feed.limit);
       }
       return items;
     } catch (error) {
@@ -591,20 +649,28 @@ async function main() {
   const results = await Promise.allSettled(FEEDS.map((feed) => fetchFeed(feed)));
   let succeeded = 0;
   let fetchedCount = 0;
-  results.forEach((result, index) => {
+  for (let index = 0; index < results.length; index++) {
+    const result = results[index];
     const feed = FEEDS[index];
     if (result.status === 'rejected') {
       log(`${feed.source} 抓取失败：${describeError(result.reason)}`);
-      return;
+      continue;
     }
     succeeded++;
     fetchedCount += result.value.length;
     for (const item of result.value) {
       if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
-      byKey.set(linkKey(item.link), item);
+      const key = linkKey(item.link);
+      const prev = byKey.get(key);
+      if (!item.image && prev && prev.source === item.source && prev.image) {
+        item.image = prev.image;
+      } else if (!item.image && feed.fetchImageFromPage) {
+        item.image = await fetchPageCover(item.link);
+      }
+      byKey.set(key, item);
     }
     log(`${feed.source} ${result.value.length} 条`);
-  });
+  }
 
   if (succeeded === 0) {
     throw new Error('全部 RSS 源抓取失败，保留上一版快照');
@@ -629,6 +695,21 @@ async function main() {
     if (seenTitles.has(key)) return false;
     seenTitles.add(key);
     return true;
+  });
+  // 外文源限制条数，避免挤占中文资讯的位置
+  const sourceLimits = new Map(
+    FEEDS.filter((feed) => feed.limit).map((feed) => [
+      feed.source,
+      feed.limit,
+    ]),
+  );
+  const perSourceCount = new Map();
+  items = items.filter((item) => {
+    const limit = sourceLimits.get(item.source);
+    if (!limit) return true;
+    const count = (perSourceCount.get(item.source) ?? 0) + 1;
+    perSourceCount.set(item.source, count);
+    return count <= limit;
   });
   if (items.length > maxItems) {
     items = items.slice(0, maxItems);
