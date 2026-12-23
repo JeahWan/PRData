@@ -861,12 +861,23 @@ async function fetchGameExtras(auth, gameIds) {
   let zhCnRegionId = null;
   const zhRegionIds = [];
   try {
-    const regions = await igdb(auth, 'regions', 'fields id,identifier; limit 500;');
+    const regions = await igdb(
+      auth,
+      'regions',
+      'fields id,identifier,name,category; limit 500;',
+    );
+    log(
+      `regions 列表：${(regions ?? [])
+        .map((region) => `${region?.id}:${region?.identifier}`)
+        .join(', ')}`,
+    );
     for (const region of regions ?? []) {
-      if (region?.identifier === 'zh-CN' || region?.identifier === 'zh-TW') {
-        zhRegionIds.push(region.id);
-        if (region.identifier === 'zh-CN') zhCnRegionId = region.id;
-      }
+      const identifier = typeof region?.identifier === 'string'
+        ? region.identifier
+        : '';
+      if (!/^zh[-_]/i.test(identifier)) continue;
+      zhRegionIds.push(region.id);
+      if (/[-_](cn|hans)$/i.test(identifier)) zhCnRegionId = region.id;
     }
   } catch (error) {
     log(`查询 regions 失败，跳过 game_localizations：${error?.message ?? error}`);
