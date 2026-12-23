@@ -1,12 +1,10 @@
 name: HLTB 静态快照同步
 
-# 每周日 UTC 14:00（北京时间 22:00）跑一次。
+# 每周日 UTC 14:00（北京时间 22:00）由 Cloudflare Worker（主仓库 tools/cron_trigger）触发 workflow_dispatch。
 # 单路每页 3 秒，全量约 4900 页，需要 4-6 小时；每 100 页把进度推到
 # hltb 分支，失败 / 超时后由 resume job 自动触发下一次 run 从断点续抓。
 # 脚本源码在主仓库 tools/hltb_sync。
 on:
-  schedule:
-    - cron: '0 14 * * 0'
   workflow_dispatch:
 
 concurrency:
