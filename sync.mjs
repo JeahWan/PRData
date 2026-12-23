@@ -75,6 +75,8 @@ function parseOptions(argv = args) {
     resumeFile: value('--resume', ''),
     // 本次拉取的数据落盘，供下一段续传
     dumpFile: value('--dump', ''),
+    // 商店中文简介 / 中文名补全：0 表示全部，调试时可传正数只请求前 N 个
+    storeLimit: Number(value('--store-limit', 0)),
   };
 }
 
@@ -554,10 +556,59 @@ function buildDetailEntry(game) {
   return detail;
 }
 
-/** 推荐分类：热门 / 新作 / 高分 / 类型 */
-function buildRecommend(games) {
+/** 推荐四分类：热门 / 新作 / 备受期待 / 高分（各最多 100 款） */
+function pickRecommendTop(games) {
   const now = Math.floor(Date.now() / 1000);
+  const byPopularity = [...games].sort(
+    (a, b) =>
+      ((b.total_rating_count ?? 0) + (b.hypes ?? 0)) -
+      ((a.total_rating_count ?? 0) + (a.hypes ?? 0)),
+  );
+  const hot = byPopularity.slice(0, 100);
+  const released = games
+    .filter((game) => {
+      const ts = game.first_release_date;
+      return typeof ts === 'number' && ts <= now;
+    })
+    .sort((a, b) => b.first_release_date - a.first_release_date)
+    .slice(0, 100);
+  // 备受期待：尚未发售、热度最高的 100 款，展示时按发售日期由近到远排
+  const upcoming = games
+    .filter((game) => {
+      const ts = game.first_release_date;
+      return typeof ts === 'number' && ts > now;
+    })
+    .sort((a, b) => hotScore(b) - hotScore(a))
+    .slice(0, 100)
+    .sort((a, b) => a.first_release_date - b.first_release_date);
+  const scored = games
+    .filter(
+      (game) =>
+        (game.total_rating ?? 0) >= 80 &&
+        (game.total_rating_count ?? 0) >= 50,
+    )
+    .sort((a, b) => b.total_rating - a.total_rating)
+    .slice(0, 100);
+  return { byPopularity, hot, released, upcoming, scored };
+}
 
+/** 推荐四分类去重后的游戏 id（按分类顺序），供商店中文简介 / 中文名补全 */
+function pickRecommendGameIds(games) {
+  const { hot, released, upcoming, scored } = pickRecommendTop(games);
+  const ids = [];
+  const seen = new Set();
+  for (const list of [hot, released, upcoming, scored]) {
+    for (const game of list) {
+      if (typeof game?.id !== 'number' || seen.has(game.id)) continue;
+      seen.add(game.id);
+      ids.push(game.id);
+    }
+  }
+  return ids;
+}
+
+/** 推荐分类：热门 / 新作 / 高分 / 类型；[storeNames] 是商店补全的中文名（gameId → 名称） */
+function buildRecommend(games, storeNames = null) {
   /**
    * 卡片字段：[id, name, coverImageId, year, rating, 中文名,
    *           gameType, mc, releaseTs, hypes, genreIds, platformIds]
@@ -571,12 +622,14 @@ function buildRecommend(games) {
   const item = (game) => {
     const meta = buildMetaEntry(game);
     const year = meta.r ? new Date(meta.r * 1000).getUTCFullYear() : null;
-    const zhName = pickZhName(
-      uniqueStrings(
-        (game.alternative_names ?? []).map((alias) => alias?.name),
-        6,
-      ),
-    );
+    const zhName =
+      storeNames?.get(game.id) ??
+      pickZhName(
+        uniqueStrings(
+          (game.alternative_names ?? []).map((alias) => alias?.name),
+          6,
+        ),
+      );
     const genreIds = [];
     for (const genre of game.genres ?? []) {
       if (typeof genre?.id === 'number' && !genreIds.includes(genre.id)) {
@@ -602,28 +655,18 @@ function buildRecommend(games) {
     ];
   };
 
-  const byPopularity = [...games].sort(
-    (a, b) =>
-      ((b.total_rating_count ?? 0) + (b.hypes ?? 0)) -
-      ((a.total_rating_count ?? 0) + (a.hypes ?? 0)),
-  );
+  const { byPopularity, hot, released, upcoming, scored } =
+    pickRecommendTop(games);
 
   const sections = [
     {
       key: 'hot',
       title: '热门推荐',
       subtitle: '玩家最近都在玩',
-      items: byPopularity.slice(0, 100).map(item),
+      items: hot.map(item),
     },
   ];
 
-  const released = games
-    .filter((game) => {
-      const ts = game.first_release_date;
-      return typeof ts === 'number' && ts <= now;
-    })
-    .sort((a, b) => b.first_release_date - a.first_release_date)
-    .slice(0, 100);
   if (released.length) {
     sections.push({
       key: 'new',
@@ -633,15 +676,6 @@ function buildRecommend(games) {
     });
   }
 
-  // 备受期待：尚未发售、热度最高的 100 款，展示时按发售日期由近到远排
-  const upcoming = games
-    .filter((game) => {
-      const ts = game.first_release_date;
-      return typeof ts === 'number' && ts > now;
-    })
-    .sort((a, b) => hotScore(b) - hotScore(a))
-    .slice(0, 100)
-    .sort((a, b) => a.first_release_date - b.first_release_date);
   if (upcoming.length) {
     sections.push({
       key: 'upcoming',
@@ -651,14 +685,6 @@ function buildRecommend(games) {
     });
   }
 
-  const scored = games
-    .filter(
-      (game) =>
-        (game.total_rating ?? 0) >= 80 &&
-        (game.total_rating_count ?? 0) >= 50,
-    )
-    .sort((a, b) => b.total_rating - a.total_rating)
-    .slice(0, 100);
   if (scored.length) {
     sections.push({
       key: 'top',
@@ -851,6 +877,474 @@ async function fetchGameExtras(auth, gameIds) {
   }
 
   return result;
+}
+
+// ===== 推荐四分类的商店中文简介 / 中文名补全 =====
+
+/** 商店补全缓存文件名（随快照一起提交，下次运行只请求新增 / 变化的商店 id） */
+const STORE_CACHE_FILE = 'store_cache.json';
+/** 补全失败的结果多久后重试（毫秒） */
+const STORE_FAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * 各商店请求间隔（串行，最保守限速）：
+ * - Steam 商店接口社区实测约 200 次 / 5 分钟 / IP，取 3s 间隔（≈100 次 / 5 分钟）
+ * - PS 商店页有 CDN 风控，2.5s 间隔
+ * - Xbox 开放目录接口较宽松，1s 间隔
+ * - NS eShop 页面 2s 间隔
+ */
+const STORE_REQUEST_GAP_MS = { steam: 3000, ps: 2500, xbox: 1000, ns: 2000 };
+const STORE_MAX_RETRY = 2;
+/** 单次运行商店补全的总时间预算，超时直接收尾（已请求的照写，剩余下次补） */
+const STORE_TOTAL_BUDGET_MS = 40 * 60 * 1000;
+const STORE_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ' +
+  'AppleWebKit/537.36 (KHTML, like Gecko) ' +
+  'Chrome/131.0.0.0 Safari/537.36';
+
+/** 是否以中文为主：需要包含汉字，且汉字数不少于拉丁字母数（与客户端一致） */
+function isChineseText(text) {
+  if (typeof text !== 'string' || !text) return false;
+  let cjk = 0;
+  let latin = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf)
+    ) {
+      cjk++;
+    } else if (
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a)
+    ) {
+      latin++;
+    }
+  }
+  return cjk > 0 && cjk >= latin;
+}
+
+/** 清洗商店文案：去 HTML 标签、常见实体、多余空白（与客户端一致） */
+function cleanStoreText(input) {
+  if (typeof input !== 'string') return '';
+  let text = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  text = text
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|div|h[1-6]|li)\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  text = text
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#(\d+);/g, (match, code) => {
+      const value = Number(code);
+      return Number.isInteger(value) && value > 0 && value <= 0x10ffff
+        ? String.fromCodePoint(value)
+        : match;
+    });
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
+/** 从候选中取第一条以中文为主的简介 */
+function pickChineseText(candidates) {
+  for (const candidate of candidates) {
+    const cleaned = cleanStoreText(candidate);
+    if (!cleaned) continue;
+    if (!isChineseText(cleaned)) continue;
+    return cleaned;
+  }
+  return null;
+}
+
+/** 取以中文为主的商店名 */
+function pickChineseName(raw) {
+  if (typeof raw !== 'string') return null;
+  const name = cleanStoreText(raw);
+  if (!name || !isChineseText(name)) return null;
+  return name;
+}
+
+/** PS 商品名末尾通常附带语言列表括号，如「Cats with Guns (日语, 韩语, 简体中文)」 */
+function pickPsName(candidates) {
+  for (const raw of candidates) {
+    const name = raw.replace(/\s*[（(][^（）()]*[）)]\s*$/, '');
+    const picked = pickChineseName(name);
+    if (picked) return picked;
+  }
+  return null;
+}
+
+/** 带重试与超时的商店请求；429 / 5xx 指数退避，403 只重试一次 */
+async function storeFetch(url, { headers = {}, timeoutMs = 15000 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= STORE_MAX_RETRY; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': STORE_USER_AGENT,
+          'Accept-Language': 'zh-CN,zh;q=0.9,zh-TW;q=0.8',
+          Accept: 'application/json,text/html,*/*;q=0.8',
+          ...headers,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await res.text();
+      if (res.ok) return text;
+      lastError = new Error(`HTTP ${res.status}`);
+      const retryable =
+        res.status === 429 ||
+        res.status >= 500 ||
+        (res.status === 403 && attempt === 0);
+      if (!retryable) throw lastError;
+      const wait = 5000 * 2 ** attempt;
+      log(`商店请求 ${res.status}，${wait}ms 后重试：${url}`);
+      await sleep(wait);
+    } catch (error) {
+      if (error === lastError) throw error;
+      lastError = error;
+      if (attempt < STORE_MAX_RETRY) await sleep(2000 * 2 ** attempt);
+    }
+  }
+  throw lastError ?? new Error('商店请求失败');
+}
+
+/** Steam appdetails（简体中文）：short_description 优先，其次 detailed_description */
+async function fetchSteamStore(appId) {
+  const url =
+    'https://store.steampowered.com/api/appdetails' +
+    `?appids=${encodeURIComponent(appId)}&l=schinese`;
+  const text = await storeFetch(url, { timeoutMs: 12000 });
+  let decoded;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!decoded || typeof decoded !== 'object') return null;
+  const node = decoded[appId] ?? decoded[Object.keys(decoded)[0]];
+  if (!node || node.success !== true || !node.data) return null;
+  const data = node.data;
+  const description = pickChineseText([
+    data.short_description,
+    data.detailed_description,
+  ]);
+  if (!description) return null;
+  return { name: pickChineseName(data.name), desc: description };
+}
+
+/** 收集 PS / NS 页面 JSON-LD 里的简介与商品名 */
+function collectStoreJsonLd(value, descriptions, names) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectStoreJsonLd(item, descriptions, names);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  const isProduct = value['@type'] === 'Product';
+  if (isProduct && typeof value.name === 'string') names.push(value.name);
+  const desc = value.description;
+  if (typeof desc === 'string' && desc) {
+    if (isProduct) descriptions.unshift(desc);
+    else descriptions.push(desc);
+  }
+  for (const item of Object.values(value)) {
+    if (item && typeof item === 'object') {
+      collectStoreJsonLd(item, descriptions, names);
+    }
+  }
+}
+
+/** PS 商店港服中文页面 */
+async function fetchPsStore(conceptId) {
+  const url =
+    'https://store.playstation.com/zh-hans-hk/concept/' +
+    encodeURIComponent(conceptId);
+  const html = await storeFetch(url, {
+    headers: {
+      'x-psn-store-locale-override': 'zh-hans-hk',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+    },
+    timeoutMs: 20000,
+  });
+  if (!html) return null;
+  const descriptions = [];
+  const names = [];
+  const ldPattern =
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  for (const match of html.matchAll(ldPattern)) {
+    try {
+      collectStoreJsonLd(JSON.parse(match[1]), descriptions, names);
+    } catch {
+      // 单个 JSON-LD 损坏时跳过
+    }
+  }
+  const descPattern = /"description"\s*:\s*"((?:\\.|[^"\\])*)"/g;
+  for (const match of html.matchAll(descPattern)) {
+    try {
+      const value = JSON.parse(`"${match[1]}"`);
+      if (typeof value === 'string') descriptions.push(value);
+    } catch {
+      // 转义异常时跳过
+    }
+  }
+  const description = pickChineseText(descriptions);
+  if (!description) return null;
+  return { name: pickPsName(names), desc: description };
+}
+
+/** Xbox / Microsoft Store 商品详情（中文市场） */
+async function fetchXboxStore(productId) {
+  const id = productId.trim();
+  if (!id) return null;
+  const url =
+    'https://displaycatalog.mp.microsoft.com/v7.0/products/' +
+    encodeURIComponent(id) +
+    '?market=CN&languages=zh-cn,zh-hans,en-us&fieldsTemplate=Details';
+  const text = await storeFetch(url, { timeoutMs: 12000 });
+  let decoded;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const props = decoded?.Product?.LocalizedProperties;
+  if (!Array.isArray(props)) return null;
+  let description = null;
+  let name = null;
+  for (const item of props) {
+    if (!item || typeof item !== 'object') continue;
+    description ??= pickChineseText([
+      item.ShortDescription,
+      item.ProductDescription,
+    ]);
+    name ??= pickChineseName(item.ProductTitle);
+    if (description && name) break;
+  }
+  if (!description) return null;
+  return { name, desc: description };
+}
+
+/** Nintendo eShop 商品页（优先使用快照里的商店地址） */
+async function fetchNsStore(target) {
+  const url =
+    target.url?.trim() ||
+    `https://ec.nintendo.com/apps/${encodeURIComponent(target.id)}`;
+  const html = await storeFetch(url, { timeoutMs: 15000 });
+  if (!html) return null;
+  const descriptions = [];
+  const names = [];
+  const ldPattern =
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  for (const match of html.matchAll(ldPattern)) {
+    try {
+      collectStoreJsonLd(JSON.parse(match[1]), descriptions, names);
+    } catch {
+      // 跳过损坏的 JSON-LD
+    }
+  }
+  const metaPattern =
+    /<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]+content=["']([^"']*)["']/gi;
+  for (const match of html.matchAll(metaPattern)) {
+    descriptions.push(match[1] ?? '');
+  }
+  const reversedPattern =
+    /<meta[^>]+content=["']([^"']*)["'][^>]+(?:name|property)=["'](?:description|og:description)["']/gi;
+  for (const match of html.matchAll(reversedPattern)) {
+    descriptions.push(match[1] ?? '');
+  }
+  const titlePattern =
+    /<meta[^>]+(?:name|property)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']*)["']/gi;
+  for (const match of html.matchAll(titlePattern)) {
+    names.push(match[1] ?? '');
+  }
+  const description = pickChineseText(descriptions);
+  if (!description) return null;
+  let name = null;
+  for (const raw of names) {
+    name = pickChineseName(raw);
+    if (name) break;
+  }
+  return { name, desc: description };
+}
+
+/**
+ * 按客户端 StoreDescriptionService 的优先级选商店目标：
+ * Steam → PS → Xbox → NS；链接口径与详情里的 external_games 过滤一致。
+ * 返回 { kind, id, url? } 或 null。
+ */
+function resolveStoreTarget(game) {
+  const links = [];
+  const seen = new Set();
+  for (const item of game.external_games ?? []) {
+    const source = item?.external_game_source;
+    if (typeof source !== 'number' || item?.uid == null) continue;
+    const uid = String(item.uid).trim();
+    if (!uid) continue;
+    const url = typeof item.url === 'string' ? item.url : null;
+    if (!isStoreLink(source, url)) continue;
+    const key = `${source}:${uid}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    links.push({ source, uid, url });
+  }
+  // Steam
+  for (const item of links) {
+    if (item.source === 1) return { kind: 'steam', id: item.uid };
+  }
+  // PS
+  for (const item of links) {
+    if (item.source === 36) return { kind: 'ps', id: item.uid };
+  }
+  // Xbox：优先微软商店 ProductId（11 / 54），再退回 Xbox 360 GUID（31）
+  for (const source of [11, 54, 31]) {
+    for (const item of links) {
+      if (item.source === source) return { kind: 'xbox', id: item.uid };
+    }
+  }
+  // NS：固定编号或 nintendo 域名链接
+  for (const item of links) {
+    const url = (item.url ?? '').toLowerCase();
+    const isNintendo =
+      item.source === 13 ||
+      url.includes('nintendo.com') ||
+      url.includes('nintendo.co.jp') ||
+      url.includes('nintendo.co.uk') ||
+      url.includes('nintendo.com.hk');
+    if (isNintendo) return { kind: 'ns', id: item.uid, url: item.url };
+  }
+  return null;
+}
+
+function fetchStoreByTarget(target) {
+  switch (target.kind) {
+    case 'steam':
+      return fetchSteamStore(target.id);
+    case 'ps':
+      return fetchPsStore(target.id);
+    case 'xbox':
+      return fetchXboxStore(target.id);
+    case 'ns':
+      return fetchNsStore(target);
+    default:
+      return Promise.resolve(null);
+  }
+}
+
+async function readStoreCache(file) {
+  try {
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.entries &&
+      typeof parsed.entries === 'object'
+    ) {
+      return parsed.entries;
+    }
+  } catch {
+    // 首次运行或缓存损坏：当作空缓存
+  }
+  return {};
+}
+
+/**
+ * 补全推荐四分类游戏的商店中文简介与中文名。
+ * 结果按「商店类型:id」缓存到 dir/store_cache.json：只对新增 / 变化的商店 id
+ * 请求，命中缓存的直接复用；请求失败记录 fail 时间戳，7 天内不重复请求。
+ * 返回 { results: Map<gameId, {name, desc}>, entries: 本次要保留的缓存 }。
+ */
+async function fetchStoreLocalizations(games, gameIds, dir, limit = 0) {
+  const oldEntries = await readStoreCache(path.join(dir, STORE_CACHE_FILE));
+  const gameById = new Map();
+  for (const game of games) gameById.set(game.id, game);
+
+  const entries = {};
+  const results = new Map();
+  const pending = new Map(); // 商店 key → { target, ids }
+  const now = Date.now();
+  let cachedCount = 0;
+  let skippedFail = 0;
+
+  for (const gameId of gameIds) {
+    const game = gameById.get(gameId);
+    if (!game) continue;
+    const target = resolveStoreTarget(game);
+    if (!target) continue;
+    const key = `${target.kind}:${target.id}`;
+    const cached = oldEntries[key];
+    if (cached && cached.desc) {
+      entries[key] = cached;
+      results.set(gameId, { name: cached.name ?? null, desc: cached.desc });
+      cachedCount++;
+      continue;
+    }
+    if (
+      cached &&
+      typeof cached.fail === 'number' &&
+      now - cached.fail < STORE_FAIL_TTL_MS
+    ) {
+      entries[key] = cached;
+      skippedFail++;
+      continue;
+    }
+    let item = pending.get(key);
+    if (!item) pending.set(key, (item = { target, ids: [] }));
+    if (!item.ids.includes(gameId)) item.ids.push(gameId);
+  }
+
+  const tasks = [...pending.entries()];
+  log(
+    `商店简介补全：推荐 ${gameIds.length} 款，缓存命中 ${cachedCount} 款、` +
+      `失败跳过 ${skippedFail} 个，待请求 ${tasks.length} 个商店页`,
+  );
+  const startedAt = Date.now();
+  let requested = 0;
+  let failed = 0;
+  for (const [key, task] of tasks) {
+    if (limit > 0 && requested >= limit) break;
+    if (Date.now() - startedAt > STORE_TOTAL_BUDGET_MS) {
+      log(
+        `商店补全超出 ${STORE_TOTAL_BUDGET_MS / 60000} 分钟预算，` +
+          `剩余 ${tasks.length - requested} 个留到下次运行`,
+      );
+      break;
+    }
+    if (requested > 0) {
+      await sleep(STORE_REQUEST_GAP_MS[task.target.kind] ?? 2000);
+    }
+    requested++;
+    let result = null;
+    try {
+      result = await fetchStoreByTarget(task.target);
+    } catch (error) {
+      log(`商店 ${key} 请求失败：${error?.message ?? error}`);
+    }
+    if (result && result.desc) {
+      const entry = {
+        name: result.name ?? null,
+        desc: result.desc.slice(0, DESC_LIMIT),
+      };
+      entries[key] = entry;
+      for (const id of task.ids) results.set(id, entry);
+    } else {
+      entries[key] = { fail: Date.now() };
+      failed++;
+    }
+    if (requested % 20 === 0 || requested === tasks.length) {
+      const elapsed = Math.round((Date.now() - startedAt) / 1000);
+      log(
+        `商店补全进度 ${requested}/${tasks.length}（失败 ${failed}，已用 ${elapsed}s）`,
+      );
+    }
+  }
+  log(
+    `商店补全完成：成功 ${results.size} 款，失败 ${failed} 个，耗时 ` +
+      `${Math.round((Date.now() - startedAt) / 1000)}s`,
+  );
+  return { results, entries };
 }
 
 /** 系列归属：collectionId → 名称、gameId → collectionId */
@@ -1089,6 +1583,7 @@ async function writeDataset(
   detailLimit,
   version,
   auth,
+  storeLimit = 0,
 ) {
   // 只保留本世代游戏（本世代主机，或 2013 年起的 PC 游戏）。
   // 索引 / 元数据 / 详情 / 系列 / 推荐都基于过滤后的集合，
@@ -1140,8 +1635,8 @@ async function writeDataset(
       ? [...games].sort((a, b) => hotScore(b) - hotScore(a)).slice(0, detailLimit)
       : games;
 
-  // 分平台发售日与本地化中文名要单独请求，只对详情池拉
-  log(`拉取详情池的 release_dates / game_localizations（${detailTargets.length} 款）`);
+  // 分平台发售日要单独请求，只对详情池拉
+  log(`拉取详情池的 release_dates（${detailTargets.length} 款）`);
   const extras = await fetchGameExtras(
     auth,
     detailTargets.map((game) => game.id),
@@ -1153,6 +1648,39 @@ async function writeDataset(
     if (extra) Object.assign(detail, extra);
     if (Object.keys(detail).length > 0) {
       detailShards[game.id % DETAIL_SHARDS][String(game.id)] = detail;
+    }
+  }
+
+  // 推荐四分类去重后的游戏：按客户端商店优先级补全中文简介与中文名，
+  // 结果直接写回快照字段（detail.desc / detail.loc / 索引别名 / 推荐 zhName），
+  // 客户端拿到快照后直接显示中文，不必再等商店请求。
+  const store = await fetchStoreLocalizations(
+    games,
+    pickRecommendGameIds(games),
+    dir,
+    storeLimit,
+  );
+  const storeNames = new Map();
+  for (const [gameId, entry] of store.results) {
+    if (entry.name) {
+      storeNames.set(gameId, entry.name);
+      // 索引别名：商店中文名放最前（客户端 pickZhName 优先选简体中文），最多 6 个
+      const indexShard = indexShards[gameId % INDEX_SHARDS];
+      const row = Array.isArray(indexShard)
+        ? indexShard.find((item) => item?.[0] === gameId)
+        : null;
+      if (row && Array.isArray(row[2])) {
+        row[2] = [
+          entry.name,
+          ...row[2].filter((name) => name !== entry.name),
+        ].slice(0, 6);
+      }
+    }
+    const detailShard = detailShards[gameId % DETAIL_SHARDS];
+    const detail = (detailShard[String(gameId)] ||= {});
+    if (entry.desc) detail.desc = entry.desc.slice(0, DESC_LIMIT);
+    if (entry.name) {
+      detail.loc = uniqueStrings([entry.name, ...(detail.loc ?? [])], 3);
     }
   }
 
@@ -1237,7 +1765,12 @@ async function writeDataset(
 
   await writeFile(
     path.join(dir, 'recommend.json'),
-    JSON.stringify(buildRecommend(games)),
+    JSON.stringify(buildRecommend(games, storeNames)),
+  );
+  // 商店补全缓存：随快照提交，下次运行命中后不再重复请求商店接口
+  await writeFile(
+    path.join(dir, STORE_CACHE_FILE),
+    JSON.stringify({ v: 1, entries: store.entries }),
   );
 
   const latest = {
@@ -1326,6 +1859,7 @@ async function run(overrides = {}) {
     opts.detailLimit,
     version,
     auth,
+    opts.storeLimit,
   );
 
   log(`完成，版本 ${version}`);
