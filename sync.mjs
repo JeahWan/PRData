@@ -235,7 +235,7 @@ const GENRE_ZH = {
   36: 'MOBA', // MOBA
 };
 
-/** 从别名里挑一个中文名，没有返回 null；有简体地区名时由调用方优先传入 */
+/** 从别名里挑一个中文名，没有返回 null */
 function pickZhName(aliases) {
   return aliases.find((name) => CJK_RE.test(name)) ?? null;
 }
@@ -554,11 +554,8 @@ function buildDetailEntry(game) {
   return detail;
 }
 
-/**
- * 推荐分类：热门 / 新作 / 高分 / 类型
- * simpNames：gameId → China 地区（region 6）简体中文名，优先于别名里的中文名
- */
-function buildRecommend(games, simpNames = new Map()) {
+/** 推荐分类：热门 / 新作 / 高分 / 类型 */
+function buildRecommend(games) {
   const now = Math.floor(Date.now() / 1000);
 
   /**
@@ -574,14 +571,12 @@ function buildRecommend(games, simpNames = new Map()) {
   const item = (game) => {
     const meta = buildMetaEntry(game);
     const year = meta.r ? new Date(meta.r * 1000).getUTCFullYear() : null;
-    const zhName =
-      simpNames.get(game.id) ??
-      pickZhName(
-        uniqueStrings(
-          (game.alternative_names ?? []).map((alias) => alias?.name),
-          6,
-        ),
-      );
+    const zhName = pickZhName(
+      uniqueStrings(
+        (game.alternative_names ?? []).map((alias) => alias?.name),
+        6,
+      ),
+    );
     const genreIds = [];
     for (const genre of game.genres ?? []) {
       if (typeof genre?.id === 'number' && !genreIds.includes(genre.id)) {
@@ -784,22 +779,16 @@ function isCurrentGenGame(game) {
 }
 
 /**
- * 批量拉详情池引用的独立端点数据：
- * - release_dates：分平台首发日期，每款游戏只留每个平台最早一条
- * - game_localizations：中文名（只查 regions 里 identifier 为 zh-CN / zh-TW 的地区）
+ * 批量拉详情池引用的 release_dates（分平台首发日期），每款游戏只留每个平台最早一条。
+ * 按 `game` 批量查询，200 款一批、id 游标翻页。
+ * 返回 Map<gameId, {rd?}>，由 writeDataset 合并进 detail 分片。
  *
- * 两个端点都按 `game` 批量查询，200 款一批、id 游标翻页。
- * 返回 { extras: Map<gameId, {rd?, loc?}>, simpNames: Map<gameId, string> }，
- * extras 由 writeDataset 合并进 detail 分片；simpNames 是 zh-CN 地区的简体
- * 中文名，供推荐卡片优先选用，避免取到繁体别名。
- *
- * 注意：game_localizations.region 是指向 /v4/regions 的引用（identifier 为
- * zh-CN / zh-TW 等），不是 release_dates 的 6 / 7 数字枚举，必须按 region id 查。
+ * 不再请求 game_localizations：IGDB 的 regions 只有 ja-JP / ko-KR / EU，
+ * 没有任何中文地区，拿不到中文名。
  */
 async function fetchGameExtras(auth, gameIds) {
   const result = new Map();
-  const simpNames = new Map();
-  if (gameIds.length === 0) return { extras: result, simpNames };
+  if (gameIds.length === 0) return result;
 
   const entryOf = (gameId) => {
     let entry = result.get(gameId);
@@ -855,61 +844,13 @@ async function fetchGameExtras(auth, gameIds) {
     }
   });
 
-  // 中文名：先查 regions 拿 zh-CN / zh-TW 的 region id，不收日文等其他地区；
-  // 每款最多 3 个
-  const names = new Map();
-  let zhCnRegionId = null;
-  const zhRegionIds = [];
-  try {
-    const regions = await igdb(
-      auth,
-      'regions',
-      'fields id,identifier,name,category; limit 500;',
-    );
-    log(
-      `regions 列表：${(regions ?? [])
-        .map((region) => `${region?.id}:${region?.identifier}`)
-        .join(', ')}`,
-    );
-    for (const region of regions ?? []) {
-      const identifier = typeof region?.identifier === 'string'
-        ? region.identifier
-        : '';
-      if (!/^zh[-_]/i.test(identifier)) continue;
-      zhRegionIds.push(region.id);
-      if (/[-_](cn|hans)$/i.test(identifier)) zhCnRegionId = region.id;
-    }
-  } catch (error) {
-    log(`查询 regions 失败，跳过 game_localizations：${error?.message ?? error}`);
-  }
-  if (zhRegionIds.length > 0) {
-    await collect('game_localizations', 'game,region,name', (row) => {
-      if (!Number.isInteger(row?.game)) return;
-      const name = row?.name;
-      if (typeof name !== 'string' || !CJK_RE.test(name)) return;
-      if (row.region === zhCnRegionId && !simpNames.has(row.game)) {
-        simpNames.set(row.game, name);
-      }
-      let perGame = names.get(row.game);
-      if (!perGame) names.set(row.game, (perGame = []));
-      // 每款最多保留 3 个不同中文名，收集阶段就截断，全量 16 万款时省内存
-      if (perGame.length < 3 && !perGame.includes(name)) perGame.push(name);
-    }, ` & region = (${zhRegionIds.join(',')})`);
-  } else {
-    log('未找到 zh-CN / zh-TW 地区，跳过 game_localizations');
-  }
-  log(`game_localizations 命中 ${names.size} 款游戏`);
-
   for (const [gameId, perGame] of dates) {
     entryOf(gameId).rd = [...perGame.entries()]
       .sort((a, b) => a[0] - b[0])
       .slice(0, 12);
   }
-  for (const [gameId, perGame] of names) {
-    entryOf(gameId).loc = perGame;
-  }
 
-  return { extras: result, simpNames };
+  return result;
 }
 
 /** 系列归属：collectionId → 名称、gameId → collectionId */
@@ -1201,7 +1142,7 @@ async function writeDataset(
 
   // 分平台发售日与本地化中文名要单独请求，只对详情池拉
   log(`拉取详情池的 release_dates / game_localizations（${detailTargets.length} 款）`);
-  const { extras, simpNames } = await fetchGameExtras(
+  const extras = await fetchGameExtras(
     auth,
     detailTargets.map((game) => game.id),
   );
@@ -1296,7 +1237,7 @@ async function writeDataset(
 
   await writeFile(
     path.join(dir, 'recommend.json'),
-    JSON.stringify(buildRecommend(games, simpNames)),
+    JSON.stringify(buildRecommend(games)),
   );
 
   const latest = {
