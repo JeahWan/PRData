@@ -613,7 +613,7 @@ function buildRecommend(games) {
       key: 'hot',
       title: '热门推荐',
       subtitle: '玩家最近都在玩',
-      items: byPopularity.slice(0, 50).map(item),
+      items: byPopularity.slice(0, 100).map(item),
     },
   ];
 
@@ -623,7 +623,7 @@ function buildRecommend(games) {
       return typeof ts === 'number' && ts <= now;
     })
     .sort((a, b) => b.first_release_date - a.first_release_date)
-    .slice(0, 50);
+    .slice(0, 100);
   if (released.length) {
     sections.push({
       key: 'new',
@@ -633,14 +633,14 @@ function buildRecommend(games) {
     });
   }
 
-  // 备受期待：尚未发售、热度最高的 50 款，展示时按发售日期由近到远排
+  // 备受期待：尚未发售、热度最高的 100 款，展示时按发售日期由近到远排
   const upcoming = games
     .filter((game) => {
       const ts = game.first_release_date;
       return typeof ts === 'number' && ts > now;
     })
     .sort((a, b) => hotScore(b) - hotScore(a))
-    .slice(0, 50)
+    .slice(0, 100)
     .sort((a, b) => a.first_release_date - b.first_release_date);
   if (upcoming.length) {
     sections.push({
@@ -658,7 +658,7 @@ function buildRecommend(games) {
         (game.total_rating_count ?? 0) >= 50,
     )
     .sort((a, b) => b.total_rating - a.total_rating)
-    .slice(0, 50);
+    .slice(0, 100);
   if (scored.length) {
     sections.push({
       key: 'top',
@@ -668,9 +668,9 @@ function buildRecommend(games) {
     });
   }
 
-  // 类型：快照里出现过的全部类型，按作品数从多到少，各自取热度最高的 60 款。
-  // 客户端首页只展示前 7 个，其余在「查看更多游戏类型」里切换；
-  // 类型浏览页打开时先用这 60 款做预览，滚到底按页加载更多。
+  // 类型：快照里出现过的全部类型，按作品数从多到少，各自只预取热度最高的
+  // 3 款（发现游戏分类卡片背景的兜底数据）。类型浏览页直接走全量类型索引
+  // `genre/{id}.json` 分页加载，首页展示哪些类型由客户端自定义。
   const genreCounts = new Map();
   const genreNames = new Map();
   for (const game of games) {
@@ -688,7 +688,7 @@ function buildRecommend(games) {
       .filter((game) =>
         (game.genres ?? []).some((genre) => genre?.id === genreId),
       )
-      .slice(0, 60);
+      .slice(0, 3);
     if (picks.length === 0) continue;
     sections.push({
       key: `genre-${genreId}`,
