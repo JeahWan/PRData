@@ -1,14 +1,12 @@
 name: IGDB 快照同步
 
-# 每天北京时间 4:17 跑一次（UTC 20:17，避开整点的排队高峰）。
+# 每天北京时间 4:17（UTC 20:17）由 Cloudflare Worker（主仓库 tools/cron_trigger）触发 workflow_dispatch。
 # 一次生成完整快照后提交，客户端经 jsDelivr 读取。
 #
 # 为什么跑在这个仓库而不是主仓库：
 # 主仓库是私有仓库，Actions 一直排队拿不到 runner；本仓库是公开仓库，
 # 配额独立且免费。脚本源码在 PR 仓库 tools/igdb_sync，改完要同步到这里。
 on:
-  schedule:
-    - cron: '17 20 * * *'
   workflow_dispatch:
     inputs:
       detail_limit:
