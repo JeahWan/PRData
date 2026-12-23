@@ -45,8 +45,12 @@ const FEEDS = [
     url: 'https://www.4gamers.com.tw/rss',
   },
   {
-    source: 'unwire.hk 游戏',
-    url: 'https://unwire.hk/game/feed/',
+    source: 'unwire.hk',
+    url: 'https://unwire.hk/category/game/feed/',
+  },
+  {
+    source: 'QooApp 新闻',
+    url: 'https://news.qoo-app.com/feed/',
   },
   {
     // 游民星空没有可用的官方 RSS（/rss/ 返回 403），使用公开的列表 JSONP 接口
