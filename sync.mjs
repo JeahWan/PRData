@@ -786,12 +786,15 @@ function isCurrentGenGame(game) {
 /**
  * 批量拉详情池引用的独立端点数据：
  * - release_dates：分平台首发日期，每款游戏只留每个平台最早一条
- * - game_localizations：中文名（只查 China 6 / Asia 7 地区）
+ * - game_localizations：中文名（只查 regions 里 identifier 为 zh-CN / zh-TW 的地区）
  *
  * 两个端点都按 `game` 批量查询，200 款一批、id 游标翻页。
  * 返回 { extras: Map<gameId, {rd?, loc?}>, simpNames: Map<gameId, string> }，
- * extras 由 writeDataset 合并进 detail 分片；simpNames 是 region 6（China）
- * 的简体中文名，供推荐卡片优先选用，避免取到繁体别名。
+ * extras 由 writeDataset 合并进 detail 分片；simpNames 是 zh-CN 地区的简体
+ * 中文名，供推荐卡片优先选用，避免取到繁体别名。
+ *
+ * 注意：game_localizations.region 是指向 /v4/regions 的引用（identifier 为
+ * zh-CN / zh-TW 等），不是 release_dates 的 6 / 7 数字枚举，必须按 region id 查。
  */
 async function fetchGameExtras(auth, gameIds) {
   const result = new Map();
@@ -852,21 +855,39 @@ async function fetchGameExtras(auth, gameIds) {
     }
   });
 
-  // 中文名：只拉中文地区（China 6 / Asia 7），不收日文等其他地区的 CJK 名称；
+  // 中文名：先查 regions 拿 zh-CN / zh-TW 的 region id，不收日文等其他地区；
   // 每款最多 3 个
   const names = new Map();
-  await collect('game_localizations', 'game,region,name', (row) => {
-    if (!Number.isInteger(row?.game)) return;
-    const name = row?.name;
-    if (typeof name !== 'string' || !CJK_RE.test(name)) return;
-    if (row.region === 6 && !simpNames.has(row.game)) {
-      simpNames.set(row.game, name);
+  let zhCnRegionId = null;
+  const zhRegionIds = [];
+  try {
+    const regions = await igdb(auth, 'regions', 'fields id,identifier; limit 500;');
+    for (const region of regions ?? []) {
+      if (region?.identifier === 'zh-CN' || region?.identifier === 'zh-TW') {
+        zhRegionIds.push(region.id);
+        if (region.identifier === 'zh-CN') zhCnRegionId = region.id;
+      }
     }
-    let perGame = names.get(row.game);
-    if (!perGame) names.set(row.game, (perGame = []));
-    // 每款最多保留 3 个不同中文名，收集阶段就截断，全量 16 万款时省内存
-    if (perGame.length < 3 && !perGame.includes(name)) perGame.push(name);
-  }, ' & region = (6,7)');
+  } catch (error) {
+    log(`查询 regions 失败，跳过 game_localizations：${error?.message ?? error}`);
+  }
+  if (zhRegionIds.length > 0) {
+    await collect('game_localizations', 'game,region,name', (row) => {
+      if (!Number.isInteger(row?.game)) return;
+      const name = row?.name;
+      if (typeof name !== 'string' || !CJK_RE.test(name)) return;
+      if (row.region === zhCnRegionId && !simpNames.has(row.game)) {
+        simpNames.set(row.game, name);
+      }
+      let perGame = names.get(row.game);
+      if (!perGame) names.set(row.game, (perGame = []));
+      // 每款最多保留 3 个不同中文名，收集阶段就截断，全量 16 万款时省内存
+      if (perGame.length < 3 && !perGame.includes(name)) perGame.push(name);
+    }, ` & region = (${zhRegionIds.join(',')})`);
+  } else {
+    log('未找到 zh-CN / zh-TW 地区，跳过 game_localizations');
+  }
+  log(`game_localizations 命中 ${names.size} 款游戏`);
 
   for (const [gameId, perGame] of dates) {
     entryOf(gameId).rd = [...perGame.entries()]
