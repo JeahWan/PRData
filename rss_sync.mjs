@@ -23,6 +23,8 @@ const FEEDS = [
   {
     source: '游研社',
     url: 'https://www.yystv.cn/rss/feed',
+    // 游研社文章页有防爬盾，正文直接从 RSS 的完整描述里保留
+    includeContent: true,
   },
   {
     source: '机核',
@@ -38,6 +40,16 @@ const FEEDS = [
     source: '游戏茶馆',
     url: 'https://www.youxichaguan.com/feed',
   },
+  {
+    source: 'PlayStation Blog',
+    url: 'https://blog.zh-hant.playstation.com/feed/',
+  },
+  {
+    // 游民星空没有可用的官方 RSS（/rss/ 返回 403），使用公开的列表 JSONP 接口
+    source: '游民星空',
+    url: 'https://www.gamersky.com/news/',
+    fetcher: fetchGamersky,
+  },
 ];
 
 /** 快照最多保留最近 7 天 */
@@ -46,6 +58,7 @@ const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_MAX_ITEMS = 500;
 const REQUEST_TIMEOUT_MS = 20000;
 const MAX_RETRY = 2;
+const MAX_CONTENT_LENGTH = 30000;
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 PlayerRoadRssBot/1.0';
@@ -306,13 +319,88 @@ function parseRssItems(xml, feed) {
       image: extractImage(block, contentEncoded, description, feed.url),
       publishedAt: Math.floor(timestamp / 1000),
     };
+    if (feed.includeContent) {
+      const content = contentEncoded || description;
+      if (content) {
+        const clipped =
+          content.length > MAX_CONTENT_LENGTH
+            ? content.slice(0, MAX_CONTENT_LENGTH)
+            : content;
+        item.content = clipped;
+      }
+    }
     if (feed.filter && !feed.filter(item)) continue;
     items.push(item);
   }
   return items;
 }
 
+/** 游民星空：列表接口返回 JSONP，body 是新闻条目 HTML 列表 */
+async function fetchGamersky(feed) {
+  let lastError;
+  const query = new URLSearchParams({
+    jsondata: JSON.stringify({
+      type: 'updatenodelabel',
+      isCache: true,
+      cacheTime: 60,
+      nodeId: '129',
+      isNodeId: 'true',
+      page: 1,
+    }),
+  });
+  const endpoint = `https://db2.gamersky.com/LabelJsonpAjax.aspx?${query}`;
+  for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Referer: 'about:blank',
+          Accept: '*/*',
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const jsonText = text.match(/\(([\s\S]+)\);/)?.[1];
+      if (!jsonText) throw new Error('列表接口返回格式异常');
+      const body = JSON.parse(jsonText).body;
+      if (typeof body !== 'string') throw new Error('列表接口缺少 body');
+      const items = [];
+      for (const match of body.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)) {
+        const block = match[1];
+        const linkMatch = block.match(
+          /<a[^>]*class="tt"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i,
+        );
+        if (!linkMatch) continue;
+        const link = normalizeArticleLink(linkMatch[1], feed.url);
+        const title = plainText(linkMatch[2]);
+        const timeTag = block.match(/<div[^>]*class="time"[^>]*>([\s\S]*?)<\/div>/i);
+        if (!link || !title || !timeTag) continue;
+        // 列表时间按北京时间展示：2026-12-23 20:12
+        const timeText = plainText(timeTag[1]);
+        const timestamp = Date.parse(`${timeText.replace(' ', 'T')}+08:00`);
+        if (!Number.isFinite(timestamp)) continue;
+        const imgTag = firstTag(block, 'img');
+        items.push({
+          title,
+          link,
+          source: feed.source,
+          image: resolveImageUrl(tagAttr(imgTag, 'src'), feed.url),
+          publishedAt: Math.floor(timestamp / 1000),
+        });
+      }
+      if (items.length === 0) throw new Error('未解析到任何条目');
+      return items;
+    } catch (error) {
+      lastError = error;
+      if (attempt < MAX_RETRY) await sleep(800 * (attempt + 1));
+    }
+  }
+  throw lastError ?? new Error('抓取失败');
+}
+
 async function fetchFeed(feed) {
+  if (feed.fetcher) return feed.fetcher(feed);
   let lastError;
   for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
     try {
