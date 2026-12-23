@@ -2,7 +2,7 @@
 /**
  * 中文游戏资讯 RSS 快照生成脚本。
  *
- * 每小时抓取一次公开 RSS，与上一版快照合并、去重、按发布时间倒序，
+ * 定时抓取一次公开 RSS，与上一版快照合并、去重、按发布时间倒序，
  * 保留最近 7 天、最多 500 条，写到 PRData 的 `rss` 分支：
  *   data/rss.json         完整资讯列表
  *   data/rss_latest.json  版本号（客户端先读它判断是否需要更新）
@@ -23,10 +23,6 @@ const FEEDS = [
     url: 'https://www.ign.com.cn/rss',
   },
   {
-    source: '游研社',
-    url: 'https://www.yystv.cn/rss/feed',
-  },
-  {
     source: '机核',
     url: 'https://www.gcores.com/rss',
     // 机核 RSS 混有播客节目，资讯流只保留文章
@@ -45,12 +41,35 @@ const FEEDS = [
     url: 'https://blog.zh-hant.playstation.com/feed/',
   },
   {
+    source: '巴哈姆特 GNN',
+    url: 'https://gnn.gamer.com.tw/rss.php',
+  },
+  {
+    source: '4Gamers',
+    url: 'https://www.4gamers.com.tw/rss',
+  },
+  {
+    source: 'unwire.hk 游戏',
+    url: 'https://unwire.hk/game/feed/',
+  },
+  {
+    source: 'Xbox Wire 繁中',
+    url: 'https://news.xbox.com/zh-hant/feed/',
+  },
+  {
+    source: '游戏大观 GameLook',
+    url: 'https://www.gamelook.com.cn/feed',
+  },
+  {
     // 游民星空没有可用的官方 RSS（/rss/ 返回 403），使用公开的列表 JSONP 接口
     source: '游民星空',
     url: 'https://www.gamersky.com/news/',
     fetcher: fetchGamersky,
   },
 ];
+
+/** 当前仍在抓取的来源（移除来源后旧快照条目一并清掉） */
+const ACTIVE_SOURCES = new Set(FEEDS.map((feed) => feed.source));
 
 /** 快照最多保留最近 7 天 */
 const DEFAULT_RETENTION_DAYS = 7;
@@ -570,8 +589,9 @@ async function main() {
   const byKey = new Map();
   for (const item of previousItems) {
     if (!item || typeof item.link !== 'string' || !item.link) continue;
-    // 清理旧快照残留的游研社正文全文（只保留标题、链接、摘要、封面等）
+    // 清理旧快照残留的正文全文（只保留标题、链接、摘要、封面等）
     if ('content' in item) delete item.content;
+    if (!ACTIVE_SOURCES.has(item.source)) continue;
     if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
     // 旧快照里的 HTTP 图片地址一并升级为 HTTPS
     if (typeof item.image === 'string' && item.image) {
