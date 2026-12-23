@@ -45,12 +45,20 @@ const FEEDS = [
     url: 'https://www.4gamers.com.tw/rss',
   },
   {
-    source: 'unwire.hk',
-    url: 'https://unwire.hk/category/game/feed/',
+    source: 'GameApps.hk',
+    url: 'https://www.gameapps.hk/rss',
   },
   {
-    source: 'QooApp 新闻',
-    url: 'https://news.qoo-app.com/feed/',
+    source: 'Gamereactor 中文',
+    url: 'https://www.gamereactor.cn/feed/',
+  },
+  {
+    source: 'ETtoday 游戏云',
+    url: 'https://game.ettoday.net/rss',
+  },
+  {
+    source: '游戏角落',
+    url: 'https://udn.com/rssfeed/news/2/7226',
   },
   {
     // 游民星空没有可用的官方 RSS（/rss/ 返回 403），使用公开的列表 JSONP 接口
