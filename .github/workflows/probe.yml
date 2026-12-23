@@ -1,0 +1,19 @@
+name: probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        env:
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST "https://id.twitch.tv/oauth2/token?client_id=$TWITCH_CLIENT_ID&client_secret=$TWITCH_CLIENT_SECRET&grant_type=client_credentials" | jq -r .access_token)
+          echo "== regions =="
+          curl -s -X POST https://api.igdb.com/v4/regions -H "Client-ID: $TWITCH_CLIENT_ID" -H "Authorization: Bearer $TOKEN" -d "fields id,identifier,name,category; limit 200;" | jq -c .
+          echo "== loc 112875 =="
+          curl -s -X POST https://api.igdb.com/v4/game_localizations -H "Client-ID: $TWITCH_CLIENT_ID" -H "Authorization: Bearer $TOKEN" -d "fields id,game,name,region,region.identifier; where game = 112875; limit 50;" | jq -c .
+          echo "== loc count zh =="
+          curl -s -X POST https://api.igdb.com/v4/game_localizations -H "Client-ID: $TWITCH_CLIENT_ID" -H "Authorization: Bearer $TOKEN" -d "fields id,name,region.identifier; where game = (112875,119133,1020,1879); limit 50;" | jq -c .
