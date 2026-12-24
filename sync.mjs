@@ -883,8 +883,8 @@ async function fetchGameExtras(auth, gameIds) {
 
 /** 商店补全缓存文件名（随快照一起提交，下次运行只请求新增 / 变化的商店 id） */
 const STORE_CACHE_FILE = 'store_cache.json';
-/** 缓存版本：v3 起 PS 简介去掉套装包提示与版权声明，旧 PS 缓存重拉 */
-const STORE_CACHE_VERSION = 3;
+/** 缓存版本：v4 起 Steam 简介改取完整 detailed_description，旧 PS / Steam 缓存重拉 */
+const STORE_CACHE_VERSION = 4;
 /** 补全失败的结果多久后重试（毫秒） */
 const STORE_FAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /**
@@ -1050,7 +1050,7 @@ async function storeFetch(url, { headers = {}, timeoutMs = 15000 } = {}) {
   throw lastError ?? new Error('商店请求失败');
 }
 
-/** Steam appdetails（简体中文）：short_description 优先，其次 detailed_description */
+/** Steam appdetails（简体中文）：detailed_description 完整简介优先，缺失时退回 short_description */
 async function fetchSteamStore(appId) {
   const url =
     'https://store.steampowered.com/api/appdetails' +
@@ -1067,8 +1067,8 @@ async function fetchSteamStore(appId) {
   if (!node || node.success !== true || !node.data) return null;
   const data = node.data;
   const description = pickChineseText([
-    data.short_description,
     data.detailed_description,
+    data.short_description,
   ]);
   if (!description) return null;
   return { name: pickChineseName(data.name), desc: description };
@@ -1365,10 +1365,15 @@ async function readStoreCache(file) {
   return {};
 }
 
-/** 缓存条目是否可复用：旧版 PS 简介只有 SHORT 一句话，需重新拉取 */
+/** 缓存条目是否可复用：旧版 PS / Steam 简介不够完整，需重新拉取 */
 function isStoreCacheUsable(key, entry) {
   if (!entry || !entry.desc) return false;
-  if (key.startsWith('ps:') && entry.v !== STORE_CACHE_VERSION) return false;
+  if (
+    (key.startsWith('ps:') || key.startsWith('steam:')) &&
+    entry.v !== STORE_CACHE_VERSION
+  ) {
+    return false;
+  }
   return true;
 }
 
