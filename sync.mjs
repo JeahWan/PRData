@@ -479,6 +479,48 @@ function isUsableStoreLink(source, uid, url) {
   return true;
 }
 
+/** 语言段（en / en-us / zh-hans-hk 等），规范化链接时去掉 */
+const LOCALE_SEGMENT_PATTERN = /^[a-z]{2}(-[a-z0-9]{2,4})?$/i;
+
+/**
+ * 商店链接规范化 key：去掉协议、www.、开头语言段、query / fragment；
+ * GOG 额外去掉 slug 尾部的 `_game`（IGDB 重复收录的旧链接会重定向到主页）。
+ */
+function canonicalStoreUrlKey(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    let segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length && LOCALE_SEGMENT_PATTERN.test(segments[0])) {
+      segments = segments.slice(1);
+    }
+    if (host.includes('gog.com')) {
+      const index = segments.indexOf('game');
+      if (index >= 0 && index + 1 < segments.length) {
+        let slug = segments[index + 1].toLowerCase();
+        while (slug.endsWith('_game') && slug.length > '_game'.length) {
+          slug = slug.slice(0, -'_game'.length);
+        }
+        return `${host}/game/${slug}`;
+      }
+    }
+    return `${host}/${segments.join('/')}`;
+  } catch {
+    return null;
+  }
+}
+
+/** 商店链接去重 key：与客户端 StorePriceService.linkKey 保持一致 */
+function storeLinkDedupeKey(source, uid, url) {
+  const id = String(uid ?? '').trim();
+  const normalized = source === 54 || source === 31 ? 11 : source;
+  if (normalized === 11) return `11:${id}`;
+  const canonical = canonicalStoreUrlKey(url);
+  if (canonical) return `${normalized}:${canonical}`;
+  return `${normalized}:${id}`;
+}
+
 /** 规范化链接地址：Steam 缺 url 时按 appid 补全 */
 function normalizeStoreUrl(source, uid, url) {
   const id = String(uid ?? '').trim();
@@ -587,7 +629,7 @@ function buildDetailEntry(game) {
     const uid = String(item.uid).trim();
     if (!uid) continue;
     if (!isStoreLink(source, item.url)) continue;
-    const key = `${source === 54 ? 11 : source}:${uid}`;
+    const key = storeLinkDedupeKey(source, uid, item.url);
     if (seenExternal.has(key)) continue;
     seenExternal.add(key);
     if (isUsableStoreLink(source, uid, item.url)) {
@@ -1356,7 +1398,7 @@ function resolveStoreTargets(game) {
     if (!uid) continue;
     const url = typeof item.url === 'string' ? item.url : null;
     if (!isUsableStoreLink(source, uid, url)) continue;
-    const key = `${source === 54 ? 11 : source}:${uid}`;
+    const key = storeLinkDedupeKey(source, uid, url);
     if (seen.has(key)) continue;
     seen.add(key);
     links.push({ source, uid, url: normalizeStoreUrl(source, uid, url) });
