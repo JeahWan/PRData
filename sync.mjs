@@ -883,8 +883,8 @@ async function fetchGameExtras(auth, gameIds) {
 
 /** 商店补全缓存文件名（随快照一起提交，下次运行只请求新增 / 变化的商店 id） */
 const STORE_CACHE_FILE = 'store_cache.json';
-/** 缓存版本：v2 起 PS 简介改取 LONG 完整文案并清洗商品名后缀，旧 PS 缓存重拉 */
-const STORE_CACHE_VERSION = 2;
+/** 缓存版本：v3 起 PS 简介去掉套装包提示与版权声明，旧 PS 缓存重拉 */
+const STORE_CACHE_VERSION = 3;
 /** 补全失败的结果多久后重试（毫秒） */
 const STORE_FAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /**
@@ -947,6 +947,33 @@ function cleanStoreText(input) {
         ? String.fromCodePoint(value)
         : match;
     });
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
+/**
+ * 清理 PS 商店简介：
+ * - 去掉开头的套装包提示（如「※另有包含此单独商品的套装包。请注意切勿重复购买。」）
+ * - 去掉末尾的版权声明（「Copyright：© ...」）与 SEN 服务条款
+ */
+function cleanPsStoreDescription(input) {
+  if (typeof input !== 'string') return '';
+  let text = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  // 开头套装包 / 重复购买提示，简繁两种文案都覆盖
+  text = text.replace(
+    /^[ \t]*(?:※[ \t]*)?[^\n]*(?:重複購買|重复购买)[^\n]*\n*/,
+    '',
+  );
+  // 版权声明行起整段截断（Copyright / © / ℗ / ™ 开头的行）
+  const copyright = text.match(/^[ \t]*(?:copyright\b|©|℗|™)/im);
+  if (copyright && copyright.index != null) {
+    text = text.slice(0, copyright.index);
+  }
+  // 没有版权段时单独出现的 SEN 服务条款 / 使用协议说明
+  text = text.replace(
+    /^[ \t]*[^\n]*(?:SEN\s*(?:服务条款|服務條款|服务协议|服務協議)|使用协议|使用協議|服务条款|服務條款)[^\n]*\n*/gim,
+    '',
+  );
   text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
   return text.trim();
 }
@@ -1167,7 +1194,9 @@ async function fetchPsStore(conceptId) {
       // 转义异常时跳过
     }
   }
-  const description = pickChineseText([...longDescriptions, ...descriptions]);
+  const picked = pickChineseText([...longDescriptions, ...descriptions]);
+  if (!picked) return null;
+  const description = cleanPsStoreDescription(picked);
   if (!description) return null;
   return { name: pickPsName(names), desc: description };
 }
