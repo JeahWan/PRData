@@ -883,8 +883,8 @@ async function fetchGameExtras(auth, gameIds) {
 
 /** 商店补全缓存文件名（随快照一起提交，下次运行只请求新增 / 变化的商店 id） */
 const STORE_CACHE_FILE = 'store_cache.json';
-/** 缓存版本：v4 起 Steam 简介改取完整 detailed_description，旧 PS / Steam 缓存重拉 */
-const STORE_CACHE_VERSION = 4;
+/** 缓存版本：v5 起 Steam 简介只取「关于游戏」之后的正文，旧 PS / Steam 缓存重拉 */
+const STORE_CACHE_VERSION = 5;
 /** 补全失败的结果多久后重试（毫秒） */
 const STORE_FAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /**
@@ -978,6 +978,20 @@ function cleanPsStoreDescription(input) {
   return text.trim();
 }
 
+/**
+ * Steam 长简介前面常放豪华版 / 同捆包等营销文案，存在「关于游戏」标题时
+ * 只取该标题之后的正文；没有该标题则原样返回。
+ */
+function steamAboutSection(html) {
+  if (typeof html !== 'string') return '';
+  const match = html.match(
+    /<h[1-3][^>]*>\s*(?:关于(?:此|这)?(?:款)?游戏|關於(?:此|這)?(?:款)?遊戲|游戏介绍|遊戲介紹|about\s+(?:the|this)\s+game)\s*<\/h[1-3]>/i,
+  );
+  if (!match || match.index == null) return html;
+  const rest = html.slice(match.index + match[0].length).trim();
+  return rest || html;
+}
+
 /** 从候选中取第一条以中文为主的简介 */
 function pickChineseText(candidates) {
   for (const candidate of candidates) {
@@ -1067,7 +1081,7 @@ async function fetchSteamStore(appId) {
   if (!node || node.success !== true || !node.data) return null;
   const data = node.data;
   const description = pickChineseText([
-    data.detailed_description,
+    steamAboutSection(data.detailed_description),
     data.short_description,
   ]);
   if (!description) return null;
