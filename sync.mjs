@@ -883,6 +883,8 @@ async function fetchGameExtras(auth, gameIds) {
 
 /** 商店补全缓存文件名（随快照一起提交，下次运行只请求新增 / 变化的商店 id） */
 const STORE_CACHE_FILE = 'store_cache.json';
+/** 缓存版本：v2 起 PS 简介改取 LONG 完整文案并清洗商品名后缀，旧 PS 缓存重拉 */
+const STORE_CACHE_VERSION = 2;
 /** 补全失败的结果多久后重试（毫秒） */
 const STORE_FAIL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /**
@@ -968,11 +970,20 @@ function pickChineseName(raw) {
   return name;
 }
 
-/** PS 商品名末尾通常附带语言列表括号，如「Cats with Guns (日语, 韩语, 简体中文)」 */
+/** 清理商店商品名：去掉末尾语言列表括号与「数码一般版」等发行形式后缀（与客户端一致） */
+function cleanStoreProductName(raw) {
+  let name = raw.replace(/\s*[（(][^（）()]*[）)]\s*$/, '');
+  name = name.replace(
+    /\s*[-–—－]\s*(?:数码|数位|数字|數碼|數位|數字|下載|下载|Digital)[^\-–—－]*?(?:版|Edition)\s*$/i,
+    '',
+  );
+  return name.trim();
+}
+
+/** PS 商品名末尾通常附带语言列表括号与发行形式后缀，如「极地战嚎 3：经典版 - 数码一般版 (韩语, …)」 */
 function pickPsName(candidates) {
   for (const raw of candidates) {
-    const name = raw.replace(/\s*[（(][^（）()]*[）)]\s*$/, '');
-    const picked = pickChineseName(name);
+    const picked = pickChineseName(cleanStoreProductName(raw));
     if (picked) return picked;
   }
   return null;
@@ -1057,6 +1068,70 @@ function collectStoreJsonLd(value, descriptions, names) {
   }
 }
 
+/**
+ * 解析 PS 页面 __NEXT_DATA__ 内嵌的 batarangs JSON（其 text 字段是
+ * `<script type="application/json">{...}</script>`），收集商品 LONG / SHORT
+ * 简介与商品名。JSON-LD 的 description 只有 SHORT 一句话，完整简介在 LONG。
+ */
+function collectPsNextData(html, longDescriptions, descriptions, names) {
+  const match = html.match(
+    /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i,
+  );
+  if (!match) return;
+  const seenTexts = new Set();
+  const walk = (value, depth) => {
+    if (depth > 24) return;
+    if (typeof value === 'string') {
+      if (!value.includes('descriptions')) return;
+      if (seenTexts.has(value)) return;
+      seenTexts.add(value);
+      const innerMatch = value.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
+      const inner = innerMatch ? innerMatch[1] : value;
+      if (!inner.trimStart().startsWith('{')) return;
+      try {
+        walk(JSON.parse(inner), 0);
+      } catch {
+        // 跳过无法解析的内嵌 JSON
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item && typeof item === 'object') walk(item, depth + 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value.descriptions)) {
+      if (typeof value.name === 'string' && value.name.trim()) {
+        names.push(value.name.trim());
+      }
+      for (const item of value.descriptions) {
+        if (
+          !item ||
+          typeof item !== 'object' ||
+          typeof item.value !== 'string' ||
+          !item.value
+        ) {
+          continue;
+        }
+        if (item.type === 'LONG') longDescriptions.push(item.value);
+        else if (item.type === 'SHORT') descriptions.push(item.value);
+      }
+    }
+    for (const item of Object.values(value)) {
+      if (typeof item === 'string' || (item && typeof item === 'object')) {
+        walk(item, depth + 1);
+      }
+    }
+  };
+  try {
+    walk(JSON.parse(match[1]), 0);
+  } catch {
+    // NEXT_DATA 损坏时退回 JSON-LD / 正则结果
+  }
+}
+
 /** PS 商店港服中文页面 */
 async function fetchPsStore(conceptId) {
   const url =
@@ -1070,8 +1145,10 @@ async function fetchPsStore(conceptId) {
     timeoutMs: 20000,
   });
   if (!html) return null;
+  const longDescriptions = [];
   const descriptions = [];
   const names = [];
+  collectPsNextData(html, longDescriptions, descriptions, names);
   const ldPattern =
     /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   for (const match of html.matchAll(ldPattern)) {
@@ -1090,7 +1167,7 @@ async function fetchPsStore(conceptId) {
       // 转义异常时跳过
     }
   }
-  const description = pickChineseText(descriptions);
+  const description = pickChineseText([...longDescriptions, ...descriptions]);
   if (!description) return null;
   return { name: pickPsName(names), desc: description };
 }
@@ -1171,11 +1248,12 @@ async function fetchNsStore(target) {
 }
 
 /**
- * 按客户端 StoreDescriptionService 的优先级选商店目标：
- * Steam → PS → Xbox → NS；链接口径与详情里的 external_games 过滤一致。
- * 返回 { kind, id, url? } 或 null。
+ * 按客户端 StoreDescriptionService 的优先级列出商店目标候选：
+ * Steam → PS → Xbox → NS；前一来源请求失败或返回非中文内容时依次降级。
+ * 链接口径与详情里的 external_games 过滤一致。
+ * 返回 [{ kind, id, url? }, ...]（按优先级去重，可能为空数组）。
  */
-function resolveStoreTarget(game) {
+function resolveStoreTargets(game) {
   const links = [];
   const seen = new Set();
   for (const item of game.external_games ?? []) {
@@ -1190,18 +1268,26 @@ function resolveStoreTarget(game) {
     seen.add(key);
     links.push({ source, uid, url });
   }
+  const targets = [];
+  const added = new Set();
+  const add = (target) => {
+    const key = `${target.kind}:${target.id}`;
+    if (added.has(key)) return;
+    added.add(key);
+    targets.push(target);
+  };
   // Steam
   for (const item of links) {
-    if (item.source === 1) return { kind: 'steam', id: item.uid };
+    if (item.source === 1) add({ kind: 'steam', id: item.uid });
   }
   // PS
   for (const item of links) {
-    if (item.source === 36) return { kind: 'ps', id: item.uid };
+    if (item.source === 36) add({ kind: 'ps', id: item.uid });
   }
   // Xbox：优先微软商店 ProductId（11 / 54），再退回 Xbox 360 GUID（31）
   for (const source of [11, 54, 31]) {
     for (const item of links) {
-      if (item.source === source) return { kind: 'xbox', id: item.uid };
+      if (item.source === source) add({ kind: 'xbox', id: item.uid });
     }
   }
   // NS：固定编号或 nintendo 域名链接
@@ -1213,9 +1299,9 @@ function resolveStoreTarget(game) {
       url.includes('nintendo.co.jp') ||
       url.includes('nintendo.co.uk') ||
       url.includes('nintendo.com.hk');
-    if (isNintendo) return { kind: 'ns', id: item.uid, url: item.url };
+    if (isNintendo) add({ kind: 'ns', id: item.uid, url: item.url });
   }
-  return null;
+  return targets;
 }
 
 function fetchStoreByTarget(target) {
@@ -1250,10 +1336,29 @@ async function readStoreCache(file) {
   return {};
 }
 
+/** 缓存条目是否可复用：旧版 PS 简介只有 SHORT 一句话，需重新拉取 */
+function isStoreCacheUsable(key, entry) {
+  if (!entry || !entry.desc) return false;
+  if (key.startsWith('ps:') && entry.v !== STORE_CACHE_VERSION) return false;
+  return true;
+}
+
+/** 商店补全失败记录是否仍在冷却期（7 天内不重复请求） */
+function isStoreFailCooling(entry, now) {
+  return (
+    entry &&
+    !entry.desc &&
+    typeof entry.fail === 'number' &&
+    now - entry.fail < STORE_FAIL_TTL_MS
+  );
+}
+
 /**
  * 补全推荐四分类游戏的商店中文简介与中文名。
  * 结果按「商店类型:id」缓存到 dir/store_cache.json：只对新增 / 变化的商店 id
  * 请求，命中缓存的直接复用；请求失败记录 fail 时间戳，7 天内不重复请求。
+ * 每个游戏按 Steam → PS → Xbox → NS 依次尝试，前一来源失败或返回非中文内容时
+ * 降级到下一个来源，结果记在命中的商店 key 下。
  * 返回 { results: Map<gameId, {name, desc}>, entries: 本次要保留的缓存 }。
  */
 async function fetchStoreLocalizations(games, gameIds, dir, limit = 0) {
@@ -1263,7 +1368,7 @@ async function fetchStoreLocalizations(games, gameIds, dir, limit = 0) {
 
   const entries = {};
   const results = new Map();
-  const pending = new Map(); // 商店 key → { target, ids }
+  const pending = new Map(); // 候选链 key → { targets, ids }
   const now = Date.now();
   let cachedCount = 0;
   let skippedFail = 0;
@@ -1271,72 +1376,123 @@ async function fetchStoreLocalizations(games, gameIds, dir, limit = 0) {
   for (const gameId of gameIds) {
     const game = gameById.get(gameId);
     if (!game) continue;
-    const target = resolveStoreTarget(game);
-    if (!target) continue;
-    const key = `${target.kind}:${target.id}`;
-    const cached = oldEntries[key];
-    if (cached && cached.desc) {
-      entries[key] = cached;
-      results.set(gameId, { name: cached.name ?? null, desc: cached.desc });
+    const targets = resolveStoreTargets(game);
+    if (targets.length === 0) continue;
+    // 按候选顺序查旧缓存：任一首选来源命中即可复用
+    let hitKey = null;
+    let hit = null;
+    let allCooling = true;
+    for (const target of targets) {
+      const key = `${target.kind}:${target.id}`;
+      const cached = oldEntries[key];
+      if (isStoreCacheUsable(key, cached)) {
+        hitKey = key;
+        hit = cached;
+        break;
+      }
+      if (!isStoreFailCooling(cached, now)) allCooling = false;
+    }
+    if (hit) {
+      entries[hitKey] = hit;
+      results.set(gameId, { name: hit.name ?? null, desc: hit.desc });
       cachedCount++;
       continue;
     }
-    if (
-      cached &&
-      typeof cached.fail === 'number' &&
-      now - cached.fail < STORE_FAIL_TTL_MS
-    ) {
-      entries[key] = cached;
+    if (allCooling) {
+      // 所有候选都在失败冷却期：保留 fail 记录，7 天内不重复请求
+      for (const target of targets) {
+        const key = `${target.kind}:${target.id}`;
+        entries[key] = oldEntries[key];
+      }
       skippedFail++;
       continue;
     }
-    let item = pending.get(key);
-    if (!item) pending.set(key, (item = { target, ids: [] }));
+    const chainKey = targets.map((t) => `${t.kind}:${t.id}`).join('|');
+    let item = pending.get(chainKey);
+    if (!item) pending.set(chainKey, (item = { targets, ids: [] }));
     if (!item.ids.includes(gameId)) item.ids.push(gameId);
   }
 
-  const tasks = [...pending.entries()];
+  const tasks = [...pending.values()];
+  const targetCount = tasks.reduce((sum, task) => sum + task.targets.length, 0);
   log(
     `商店简介补全：推荐 ${gameIds.length} 款，缓存命中 ${cachedCount} 款、` +
-      `失败跳过 ${skippedFail} 个，待请求 ${tasks.length} 个商店页`,
+      `失败跳过 ${skippedFail} 个，待请求 ${tasks.length} 个游戏` +
+      `（最多 ${targetCount} 个商店页）`,
   );
   const startedAt = Date.now();
   let requested = 0;
   let failed = 0;
-  for (const [key, task] of tasks) {
-    if (limit > 0 && requested >= limit) break;
-    if (Date.now() - startedAt > STORE_TOTAL_BUDGET_MS) {
-      log(
-        `商店补全超出 ${STORE_TOTAL_BUDGET_MS / 60000} 分钟预算，` +
-          `剩余 ${tasks.length - requested} 个留到下次运行`,
-      );
-      break;
-    }
-    if (requested > 0) {
-      await sleep(STORE_REQUEST_GAP_MS[task.target.kind] ?? 2000);
-    }
-    requested++;
-    let result = null;
-    try {
-      result = await fetchStoreByTarget(task.target);
-    } catch (error) {
-      log(`商店 ${key} 请求失败：${error?.message ?? error}`);
-    }
-    if (result && result.desc) {
-      const entry = {
-        name: result.name ?? null,
-        desc: result.desc.slice(0, DESC_LIMIT),
-      };
-      entries[key] = entry;
-      for (const id of task.ids) results.set(id, entry);
-    } else {
+  let processed = 0;
+  // 本次运行内已请求过的候选结果（含失败 null），不同游戏的候选链共享时复用
+  const fetched = new Map();
+
+  for (const task of tasks) {
+    let interrupted = false;
+    let succeeded = false;
+    for (const target of task.targets) {
+      if (limit > 0 && requested >= limit) {
+        interrupted = true;
+        break;
+      }
+      if (Date.now() - startedAt > STORE_TOTAL_BUDGET_MS) {
+        log(
+          `商店补全超出 ${STORE_TOTAL_BUDGET_MS / 60000} 分钟预算，` +
+            `剩余 ${tasks.length - processed} 个留到下次运行`,
+        );
+        interrupted = true;
+        break;
+      }
+      const key = `${target.kind}:${target.id}`;
+      const cached = oldEntries[key];
+      if (isStoreCacheUsable(key, cached)) {
+        entries[key] = cached;
+        for (const id of task.ids) results.set(id, cached);
+        succeeded = true;
+        break;
+      }
+      if (isStoreFailCooling(cached, Date.now())) {
+        // 该候选失败仍在冷却期：跳过，保留 fail 记录并降级到下一个来源
+        entries[key] = cached;
+        continue;
+      }
+      let result;
+      if (fetched.has(key)) {
+        result = fetched.get(key);
+      } else {
+        if (requested > 0) {
+          await sleep(STORE_REQUEST_GAP_MS[target.kind] ?? 2000);
+        }
+        requested++;
+        try {
+          result = await fetchStoreByTarget(target);
+        } catch (error) {
+          log(`商店 ${key} 请求失败：${error?.message ?? error}`);
+          result = null;
+        }
+        fetched.set(key, result ?? null);
+      }
+      if (result && result.desc) {
+        const entry = {
+          name: result.name ?? null,
+          desc: result.desc.slice(0, DESC_LIMIT),
+          v: STORE_CACHE_VERSION,
+        };
+        entries[key] = entry;
+        for (const id of task.ids) results.set(id, entry);
+        succeeded = true;
+        break;
+      }
+      // 请求失败 / 非中文内容：记录失败冷却，降级尝试下一个商店来源
       entries[key] = { fail: Date.now() };
-      failed++;
     }
-    if (requested % 20 === 0 || requested === tasks.length) {
+    if (interrupted) break;
+    if (!succeeded) failed++;
+    processed++;
+    if (processed % 20 === 0 || processed === tasks.length) {
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
       log(
-        `商店补全进度 ${requested}/${tasks.length}（失败 ${failed}，已用 ${elapsed}s）`,
+        `商店补全进度 ${processed}/${tasks.length}（失败 ${failed}，已用 ${elapsed}s）`,
       );
     }
   }
@@ -1770,7 +1926,7 @@ async function writeDataset(
   // 商店补全缓存：随快照提交，下次运行命中后不再重复请求商店接口
   await writeFile(
     path.join(dir, STORE_CACHE_FILE),
-    JSON.stringify({ v: 1, entries: store.entries }),
+    JSON.stringify({ v: STORE_CACHE_VERSION, entries: store.entries }),
   );
 
   const latest = {
