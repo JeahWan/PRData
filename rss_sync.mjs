@@ -399,8 +399,7 @@ let gamerskyIpsCache = null;
  * 游民接口按来源地区返回不同 IP，系统 DNS 可能拿到海外不可达的国内节点。
  * 同时问本地 DNS、1.1.1.1、8.8.8.8，公共 DNS（海外节点）优先，兜底 IP 最后。
  */
-async function resolveGamerskyIps() {
-  if (gamerskyIpsCache) return gamerskyIpsCache;
+async function resolveHostIps(host, fallbackIps = []) {
   const ips = new Set();
   const add = (list) => {
     for (const ip of list ?? []) {
@@ -411,23 +410,31 @@ async function resolveGamerskyIps() {
     const resolver = new dnsPromises.Resolver();
     resolver.setServers(servers);
     try {
-      add(await resolver.resolve4(GAMERSKY_HOST));
+      add(await resolver.resolve4(host));
     } catch {
       // 单个解析器失败不影响其他来源
     }
   }
   try {
-    add(await dnsPromises.resolve4(GAMERSKY_HOST));
+    add(await dnsPromises.resolve4(host));
   } catch {
     // 忽略，后面有兜底 IP
   }
-  add(GAMERSKY_FALLBACK_IPS);
-  gamerskyIpsCache = [...ips];
+  add(fallbackIps);
+  return [...ips];
+}
+
+async function resolveGamerskyIps() {
+  if (gamerskyIpsCache) return gamerskyIpsCache;
+  gamerskyIpsCache = await resolveHostIps(
+    GAMERSKY_HOST,
+    GAMERSKY_FALLBACK_IPS,
+  );
   return gamerskyIpsCache;
 }
 
 /** 按指定 IP 发起 HTTPS GET，SNI 与证书校验仍使用域名 */
-function getTextViaIp(url, ip) {
+function getTextViaIp(url, ip, referer = 'about:blank') {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const req = https.request(
@@ -439,7 +446,7 @@ function getTextViaIp(url, ip) {
         method: 'GET',
         headers: {
           'User-Agent': USER_AGENT,
-          Referer: 'about:blank',
+          Referer: referer,
           Accept: '*/*',
           Host: target.host,
         },
@@ -478,6 +485,66 @@ async function fetchGamerskyList(endpoint) {
   throw lastError ?? new Error('没有可用的解析 IP');
 }
 
+/** 游民站内工具推广文（图鉴 / 行情等）正文带 gamekit 工具链接 */
+const GAMERSKY_TOOL_URL = /gamekit\.gamersky\.com/i;
+/** 旧快照清理时只抓标题疑似工具推广文的条目做正文确认 */
+const GAMERSKY_TOOL_TITLE = /工具|图鉴|行情|助手|数据库|计算器|模拟器|地图|wiki/i;
+const gamerskyArticleCache = new Map();
+let knownGamerskyLinks = null;
+
+async function fetchGamerskyArticleText(url) {
+  const ips = await resolveHostIps(new URL(url).hostname);
+  for (const ip of ips) {
+    try {
+      return await getTextViaIp(url, ip, 'https://www.gamersky.com/');
+    } catch {
+      // 换下一个 IP
+    }
+  }
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Referer: 'https://www.gamersky.com/',
+      },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (res.ok) return await res.text();
+  } catch {
+    // 抓取失败时保留条目，避免误删
+  }
+  return '';
+}
+
+async function isGamerskyToolArticle(link) {
+  if (gamerskyArticleCache.has(link)) return gamerskyArticleCache.get(link);
+  let tool = false;
+  try {
+    const html = await fetchGamerskyArticleText(link);
+    tool = GAMERSKY_TOOL_URL.test(html);
+  } catch {
+    tool = false;
+  }
+  gamerskyArticleCache.set(link, tool);
+  return tool;
+}
+
+/** 限制并发地遍历，保持结果顺序 */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  return results;
+}
+
 /** 游民星空：列表接口返回 JSONP，body 是新闻条目 HTML 列表 */
 async function fetchGamersky(feed) {
   let lastError;
@@ -495,7 +562,10 @@ async function fetchGamersky(feed) {
   for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
     try {
       const text = await fetchGamerskyList(endpoint);
-      const jsonText = text.match(/\(([\s\S]+)\);/)?.[1];
+      // 接口可能返回 JSONP `({...});`，也可能直接返回纯 JSON
+      const jsonp = text.match(/\(([\s\S]+)\);/)?.[1];
+      const trimmed = text.trim();
+      const jsonText = jsonp ?? (trimmed.startsWith('{') ? trimmed : '');
       if (!jsonText) throw new Error('列表接口返回格式异常');
       const body = JSON.parse(jsonText).body;
       if (typeof body !== 'string') throw new Error('列表接口缺少 body');
@@ -525,7 +595,16 @@ async function fetchGamersky(feed) {
         });
       }
       if (items.length === 0) throw new Error('未解析到任何条目');
-      return items;
+      // 新条目抓正文过滤站内工具推广文；旧快照里已验证通过的条目不重复请求
+      const filtered = await mapWithConcurrency(items, 4, async (item) => {
+        if (knownGamerskyLinks?.has(linkKey(item.link))) return item;
+        if (await isGamerskyToolArticle(item.link)) {
+          log(`过滤游民星空站内工具文：${item.title}`);
+          return null;
+        }
+        return item;
+      });
+      return filtered.filter(Boolean);
     } catch (error) {
       lastError = error;
       if (attempt < MAX_RETRY) await sleep(800 * (attempt + 1));
@@ -638,13 +717,28 @@ async function main() {
     // 清理旧快照残留的正文全文（只保留标题、链接、摘要、封面等）
     if ('content' in item) delete item.content;
     if (!ACTIVE_SOURCES.has(item.source)) continue;
-    if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
+    if (item.source === '游民星空') {
+      if (isBlockedGamerskyItem(item)) continue;
+      // 清理旧快照里残留的站内工具推广文（按标题挑候选，正文确认后才删）
+      if (
+        GAMERSKY_TOOL_TITLE.test(item.title ?? '') &&
+        (await isGamerskyToolArticle(item.link))
+      ) {
+        log(`清理旧快照游民星空站内工具文：${item.title}`);
+        continue;
+      }
+    }
     // 旧快照里的 HTTP 图片地址一并升级为 HTTPS
     if (typeof item.image === 'string' && item.image) {
       item.image = secureUrl(item.image);
     }
     byKey.set(linkKey(item.link), item);
   }
+  knownGamerskyLinks = new Set(
+    [...byKey.values()]
+      .filter((item) => item.source === '游民星空')
+      .map((item) => linkKey(item.link)),
+  );
 
   const results = await Promise.allSettled(FEEDS.map((feed) => fetchFeed(feed)));
   let succeeded = 0;
