@@ -456,6 +456,38 @@ function isStoreLink(source, url) {
   }
 }
 
+/** 微软商店短 ProductId（12 位字母数字），source 11 / 54 的可用链接都是这种 */
+const XBOX_PRODUCT_ID_PATTERN = /^[A-Za-z0-9]{12}$/;
+/** Steam appid 必须是纯数字；IGDB 偶尔给出逗号拼接的多个 appid */
+const STEAM_APP_ID_PATTERN = /^\d+$/;
+
+/**
+ * 链接是否真的能跳到商品页。
+ * - 31（Xbox 360 Marketplace）已下线，全部跳搜索页；
+ * - 11 里带 `xbox360` 前缀的长 uid 同样是失效的 marketplace 链接；
+ * - Steam 多 appid 拼接链接无效（正常条目已另有单 appid 链接）。
+ */
+function isUsableStoreLink(source, uid, url) {
+  if (!isStoreLink(source, url)) return false;
+  const id = String(uid ?? '').trim();
+  if (!id) return false;
+  if (source === 31) return false;
+  if (source === 11 || source === 54) {
+    return XBOX_PRODUCT_ID_PATTERN.test(id);
+  }
+  if (source === 1) return STEAM_APP_ID_PATTERN.test(id);
+  return true;
+}
+
+/** 规范化链接地址：Steam 缺 url 时按 appid 补全 */
+function normalizeStoreUrl(source, uid, url) {
+  const id = String(uid ?? '').trim();
+  if (source === 1 && STEAM_APP_ID_PATTERN.test(id)) {
+    return url || `https://store.steampowered.com/app/${id}`;
+  }
+  return url ?? null;
+}
+
 /** 详情：简介、开发 / 发行、官网、标签、截图 */
 function buildDetailEntry(game) {
   const detail = {};
@@ -542,15 +574,33 @@ function buildDetailEntry(game) {
   // 来源字段是 external_game_source，uid 有时是数字（Steam appid）；
   // 11 / 31 / 54 都是微软（Microsoft Store / Xbox 360 Marketplace / Xbox）。
   // Nintendo eShop 目前没有固定编号出现在快照里，按域名兜底。
+  // 失效链接（31 与 11 的 xbox360 长 uid）仍保留 uid、url 置 null，
+  // 客户端 entryMatchesPlatformId 还要用这些 uid 按 titleId 匹配条目。
+  // 11 与 54 是同一家微软商店，同 uid 只留一条，避免详情页重复展示。
   const externals = [];
+  const fallbackExternals = [];
+  const seenExternal = new Set();
   for (const item of game.external_games ?? []) {
     const source = item?.external_game_source;
     if (typeof source !== 'number') continue;
     if (item.uid == null) continue;
+    const uid = String(item.uid).trim();
+    if (!uid) continue;
     if (!isStoreLink(source, item.url)) continue;
-    externals.push([source, String(item.uid), item.url ?? null]);
-    if (externals.length >= 6) break;
+    const key = `${source === 54 ? 11 : source}:${uid}`;
+    if (seenExternal.has(key)) continue;
+    seenExternal.add(key);
+    if (isUsableStoreLink(source, uid, item.url)) {
+      if (externals.length >= 6) continue;
+      externals.push([source, uid, normalizeStoreUrl(source, uid, item.url)]);
+    } else if (
+      (source === 11 || source === 31 || source === 54) &&
+      fallbackExternals.length < 2
+    ) {
+      fallbackExternals.push([source, uid, null]);
+    }
   }
+  externals.push(...fallbackExternals);
   if (externals.length) detail.ext = externals;
 
   return detail;
@@ -1305,11 +1355,11 @@ function resolveStoreTargets(game) {
     const uid = String(item.uid).trim();
     if (!uid) continue;
     const url = typeof item.url === 'string' ? item.url : null;
-    if (!isStoreLink(source, url)) continue;
-    const key = `${source}:${uid}`;
+    if (!isUsableStoreLink(source, uid, url)) continue;
+    const key = `${source === 54 ? 11 : source}:${uid}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    links.push({ source, uid, url });
+    links.push({ source, uid, url: normalizeStoreUrl(source, uid, url) });
   }
   const targets = [];
   const added = new Set();
@@ -1327,8 +1377,8 @@ function resolveStoreTargets(game) {
   for (const item of links) {
     if (item.source === 36) add({ kind: 'ps', id: item.uid });
   }
-  // Xbox：优先微软商店 ProductId（11 / 54），再退回 Xbox 360 GUID（31）
-  for (const source of [11, 54, 31]) {
+  // Xbox：微软商店 ProductId（11 / 54），31 已下线不抓取
+  for (const source of [11, 54]) {
     for (const item of links) {
       if (item.source === source) add({ kind: 'xbox', id: item.uid });
     }
