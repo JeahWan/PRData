@@ -423,11 +423,12 @@ function buildMetaEntry(game) {
 }
 
 // 详情里的外部商店：只保留四大平台（Steam / PlayStation / Xbox / Nintendo）。
+// 注意：IGDB external_game_source 13 是 Apple（App Store）、15 是 Android（Google Play），
+// 都不是四大平台，不要收进来；Nintendo eShop 目前在 IGDB 没有固定编号，按域名兜底。
 // 提到模块级，避免每款游戏重复创建 Set / 数组 / 闭包。
 const DETAIL_STORE_SOURCES = new Set([
   1, // Steam
   11, // Microsoft Store
-  13, // Nintendo eShop
   31, // Xbox 360 Marketplace
   36, // PlayStation Store
   54, // Xbox / Microsoft Store
@@ -1426,7 +1427,6 @@ function resolveStoreTargets(game) {
   for (const item of links) {
     const url = (item.url ?? '').toLowerCase();
     const isNintendo =
-      item.source === 13 ||
       url.includes('nintendo.com') ||
       url.includes('nintendo.co.jp') ||
       url.includes('nintendo.co.uk') ||
