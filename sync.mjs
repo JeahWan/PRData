@@ -461,11 +461,41 @@ const XBOX_PRODUCT_ID_PATTERN = /^[A-Za-z0-9]{12}$/;
 /** Steam appid 必须是纯数字；IGDB 偶尔给出逗号拼接的多个 appid */
 const STEAM_APP_ID_PATTERN = /^\d+$/;
 
+/** 语言段（en / en-us / zh-hans-hk 等），规范化链接时去掉 */
+const LOCALE_SEGMENT_PATTERN = /^[a-z]{2}(-[a-z0-9]{2,4})?$/i;
+
+/** Epic 链接只保留 store.epicgames.com 商品页，旧版 www.epicgames.com/store/* 丢弃 */
+function isEpicStoreUrl(url) {
+  if (!url) return false;
+  try {
+    return new URL(url).hostname.toLowerCase() === 'store.epicgames.com';
+  } catch {
+    return false;
+  }
+}
+
+/** Epic 链接规范化：固定 store.epicgames.com 域名并去掉开头语言段（如 /en-US/） */
+function normalizeEpicStoreUrl(url) {
+  if (!isEpicStoreUrl(url)) return null;
+  try {
+    const parsed = new URL(url);
+    let segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length && LOCALE_SEGMENT_PATTERN.test(segments[0])) {
+      segments = segments.slice(1);
+    }
+    if (!segments.length) return null;
+    return `https://store.epicgames.com/${segments.join('/')}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 链接是否真的能跳到商品页。
  * - 31（Xbox 360 Marketplace）已下线，全部跳搜索页；
  * - 11 里带 `xbox360` 前缀的长 uid 同样是失效的 marketplace 链接；
- * - Steam 多 appid 拼接链接无效（正常条目已另有单 appid 链接）。
+ * - Steam 多 appid 拼接链接无效（正常条目已另有单 appid 链接）；
+ * - Epic 只保留 store.epicgames.com（旧版 www.epicgames.com/store/* 丢弃）。
  */
 function isUsableStoreLink(source, uid, url) {
   if (!isStoreLink(source, url)) return false;
@@ -476,11 +506,9 @@ function isUsableStoreLink(source, uid, url) {
     return XBOX_PRODUCT_ID_PATTERN.test(id);
   }
   if (source === 1) return STEAM_APP_ID_PATTERN.test(id);
+  if (source === 26) return normalizeEpicStoreUrl(url) != null;
   return true;
 }
-
-/** 语言段（en / en-us / zh-hans-hk 等），规范化链接时去掉 */
-const LOCALE_SEGMENT_PATTERN = /^[a-z]{2}(-[a-z0-9]{2,4})?$/i;
 
 /**
  * 商店链接规范化 key：去掉协议、www.、开头语言段、query / fragment；
@@ -521,12 +549,13 @@ function storeLinkDedupeKey(source, uid, url) {
   return `${normalized}:${id}`;
 }
 
-/** 规范化链接地址：Steam 缺 url 时按 appid 补全 */
+/** 规范化链接地址：Steam 缺 url 时按 appid 补全；Epic 去掉语言段 */
 function normalizeStoreUrl(source, uid, url) {
   const id = String(uid ?? '').trim();
   if (source === 1 && STEAM_APP_ID_PATTERN.test(id)) {
     return url || `https://store.steampowered.com/app/${id}`;
   }
+  if (source === 26) return normalizeEpicStoreUrl(url);
   return url ?? null;
 }
 
