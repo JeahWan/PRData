@@ -22,7 +22,7 @@
  *
  * 快照只包含本世代游戏：有 PS4 / PS5 / Xbox One / Xbox Series /
  * Switch / Switch 2 平台，或者有 PC 版且首发不早于 2013 年。
- * 这个条件、捆绑包 / MOD 与已下架（IGDB status 8）的排除
+ * 这个条件、MOD 与已下架（IGDB status 8）的排除
  * 都写在 IGDB 的 where 里，拉取前直接过滤。
  *
  * 每次运行都生成完整快照（不再有快速快照 / `-slim` 版本）。
@@ -140,7 +140,7 @@ async function igdb({ token, clientId }, endpoint, body) {
  * [limit] 为 0 时拉全量；调试时可传 50000 只拉最新 5 万条，
  * 请求数降到 100 次。按 id 降序：新游戏优先。
  *
- * 本世代条件与是否排除捆绑包 / MOD 都放在 IGDB 的 where 里，
+ * 本世代条件与是否排除 MOD 都放在 IGDB 的 where 里，
  * 不符合的直接不返回，减少翻页请求数。
  *
  * [resumed] 是上一段已拉取的原始游戏数据，从最后一条 id 继续往下拉，
@@ -177,9 +177,9 @@ async function fetchGames(auth, limit = 0, resumed = []) {
       'collection.id,collection.name;',
       `where id < ${cursor} & cover != null & first_release_date != null `,
       '& version_parent = null ',
-      // 捆绑包（3）与 MOD（5）没有详情页价值，快照直接不收录；
-      // 其余衍生类型保留，供本体详情页按类型分组展示。
-      '& game_type != 3 & game_type != 5 ',
+      // 捆绑包（3）保留收录，供本体详情页按类型分组展示；
+      // MOD（5）没有详情页价值，快照直接不收录。
+      '& game_type != 5 ',
       // 已下架（status 8）没有在售渠道，拉取前就排除，少翻页
       `& status != ${DELISTED_STATUS} `,
       `& (platforms = (${currentGenPlatforms}) `,
@@ -259,7 +259,7 @@ function uniqueStrings(values, limit) {
 
 /**
  * IGDB 游戏类型（game_type）：0 = 本体，1-14 是 DLC / 扩展 / 重制等衍生条目。
- * 快照不过滤，客户端自己决定是否展示标签或剔除。
+ * 除 MOD（5）外快照不过滤，客户端自己决定是否展示标签或剔除。
  */
 const GAME_TYPE_ZH = {
   0: '本体',
@@ -1742,10 +1742,10 @@ function releaseLabel(ts) {
 }
 
 /**
- * 本体 / 重制 / 复刻 / 扩展版 / 移植版，与客户端 isCoreGame 保持一致。
+ * 本体 / 捆绑包 / 重制 / 复刻 / 扩展版 / 移植版，与客户端 isCoreGame 保持一致。
  * DLC（1）与扩展包（2）仍不进入类型索引。
  */
-const CORE_GAME_TYPES = new Set([0, 8, 9, 10, 11]);
+const CORE_GAME_TYPES = new Set([0, 3, 8, 9, 10, 11]);
 
 /**
  * 类型索引里的筛选标记位，必须与客户端 `IgdbGenreFlag` 保持一致。
