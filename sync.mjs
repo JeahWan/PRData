@@ -422,21 +422,18 @@ function buildMetaEntry(game) {
   return meta;
 }
 
-// 详情里的外部商店：只保留 Steam / GOG / Epic / PlayStation / Xbox / Nintendo。
+// 详情里的外部商店：只保留四大平台（Steam / PlayStation / Xbox / Nintendo）。
 // 提到模块级，避免每款游戏重复创建 Set / 数组 / 闭包。
 const DETAIL_STORE_SOURCES = new Set([
   1, // Steam
-  5, // GOG
   11, // Microsoft Store
-  26, // Epic Games Store
+  13, // Nintendo eShop
   31, // Xbox 360 Marketplace
   36, // PlayStation Store
   54, // Xbox / Microsoft Store
 ]);
 const DETAIL_STORE_HOSTS = [
   'store.steampowered.com',
-  'gog.com',
-  'store.epicgames.com',
   'store.playstation.com',
   'microsoft.com',
   'xbox.com',
@@ -464,38 +461,11 @@ const STEAM_APP_ID_PATTERN = /^\d+$/;
 /** 语言段（en / en-us / zh-hans-hk 等），规范化链接时去掉 */
 const LOCALE_SEGMENT_PATTERN = /^[a-z]{2}(-[a-z0-9]{2,4})?$/i;
 
-/** Epic 链接只保留 store.epicgames.com 商品页，旧版 www.epicgames.com/store/* 丢弃 */
-function isEpicStoreUrl(url) {
-  if (!url) return false;
-  try {
-    return new URL(url).hostname.toLowerCase() === 'store.epicgames.com';
-  } catch {
-    return false;
-  }
-}
-
-/** Epic 链接规范化：固定 store.epicgames.com 域名并去掉开头语言段（如 /en-US/） */
-function normalizeEpicStoreUrl(url) {
-  if (!isEpicStoreUrl(url)) return null;
-  try {
-    const parsed = new URL(url);
-    let segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.length && LOCALE_SEGMENT_PATTERN.test(segments[0])) {
-      segments = segments.slice(1);
-    }
-    if (!segments.length) return null;
-    return `https://store.epicgames.com/${segments.join('/')}`;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 链接是否真的能跳到商品页。
  * - 31（Xbox 360 Marketplace）已下线，全部跳搜索页；
  * - 11 里带 `xbox360` 前缀的长 uid 同样是失效的 marketplace 链接；
- * - Steam 多 appid 拼接链接无效（正常条目已另有单 appid 链接）；
- * - Epic 只保留 store.epicgames.com（旧版 www.epicgames.com/store/* 丢弃）。
+ * - Steam 多 appid 拼接链接无效（正常条目已另有单 appid 链接）。
  */
 function isUsableStoreLink(source, uid, url) {
   if (!isStoreLink(source, url)) return false;
@@ -506,7 +476,6 @@ function isUsableStoreLink(source, uid, url) {
     return XBOX_PRODUCT_ID_PATTERN.test(id);
   }
   if (source === 1) return STEAM_APP_ID_PATTERN.test(id);
-  if (source === 26) return normalizeEpicStoreUrl(url) != null;
   return true;
 }
 
@@ -549,13 +518,12 @@ function storeLinkDedupeKey(source, uid, url) {
   return `${normalized}:${id}`;
 }
 
-/** 规范化链接地址：Steam 缺 url 时按 appid 补全；Epic 去掉语言段 */
+/** 规范化链接地址：Steam 缺 url 时按 appid 补全 */
 function normalizeStoreUrl(source, uid, url) {
   const id = String(uid ?? '').trim();
   if (source === 1 && STEAM_APP_ID_PATTERN.test(id)) {
     return url || `https://store.steampowered.com/app/${id}`;
   }
-  if (source === 26) return normalizeEpicStoreUrl(url);
   return url ?? null;
 }
 
@@ -641,7 +609,7 @@ function buildDetailEntry(game) {
     if (Object.keys(flags).length) detail.mp = flags;
   }
 
-  // 外部商店：只保留 Steam / GOG / Epic / PlayStation / Xbox / Nintendo。
+  // 外部商店：只保留四大平台（Steam / PlayStation / Xbox / Nintendo）。
   // 来源字段是 external_game_source，uid 有时是数字（Steam appid）；
   // 11 / 31 / 54 都是微软（Microsoft Store / Xbox 360 Marketplace / Xbox）。
   // Nintendo eShop 目前没有固定编号出现在快照里，按域名兜底。
