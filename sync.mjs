@@ -648,14 +648,20 @@ function buildDetailEntry(game) {
 
 /** 推荐四分类：热门 / 新作 / 备受期待 / 高分（各最多 100 款） */
 function pickRecommendTop(games) {
+  // 与客户端 isCoreGame 保持一致：先剔除非核心类型（DLC / 扩展包 / 更新等），
+  // 再取前 100，避免客户端过滤后不足 100 条
+  const coreGames = games.filter((game) => {
+    const type = typeof game.game_type === 'number' ? game.game_type : 0;
+    return CORE_GAME_TYPES.has(type);
+  });
   const now = Math.floor(Date.now() / 1000);
-  const byPopularity = [...games].sort(
+  const byPopularity = [...coreGames].sort(
     (a, b) =>
       ((b.total_rating_count ?? 0) + (b.hypes ?? 0)) -
       ((a.total_rating_count ?? 0) + (a.hypes ?? 0)),
   );
   const hot = byPopularity.slice(0, 100);
-  const released = games
+  const released = coreGames
     .filter((game) => {
       const ts = game.first_release_date;
       return typeof ts === 'number' && ts <= now;
@@ -663,7 +669,7 @@ function pickRecommendTop(games) {
     .sort((a, b) => b.first_release_date - a.first_release_date)
     .slice(0, 100);
   // 备受期待：尚未发售、热度最高的 100 款，展示时按发售日期由近到远排
-  const upcoming = games
+  const upcoming = coreGames
     .filter((game) => {
       const ts = game.first_release_date;
       return typeof ts === 'number' && ts > now;
@@ -671,7 +677,7 @@ function pickRecommendTop(games) {
     .sort((a, b) => hotScore(b) - hotScore(a))
     .slice(0, 100)
     .sort((a, b) => a.first_release_date - b.first_release_date);
-  const scored = games
+  const scored = coreGames
     .filter(
       (game) =>
         (game.total_rating ?? 0) >= 80 &&
@@ -1919,6 +1925,24 @@ async function writeDataset(
       rel.add(game.id);
       parent.rel = [...rel];
     }
+  }
+
+  // 捆绑包（game_type 3）包含的游戏：IGDB 没有 bundle 侧的直接字段，
+  // 由成员游戏自己的 bundles 字段（所属捆绑包 id）反向聚合，
+  // 写到 bundle meta 的 bg，供详情页「捆绑包内容」展示，截断控制体积。
+  const bundleGames = new Map();
+  for (const game of games) {
+    if (!Array.isArray(game.bundles) || game.bundles.length === 0) continue;
+    for (const bundleId of game.bundles) {
+      if (typeof bundleId !== 'number' || bundleId === game.id) continue;
+      let ids = bundleGames.get(bundleId);
+      if (!ids) bundleGames.set(bundleId, (ids = []));
+      if (ids.length < 60 && !ids.includes(game.id)) ids.push(game.id);
+    }
+  }
+  for (const [bundleId, ids] of bundleGames) {
+    const meta = metaShards[bundleId % META_SHARDS][String(bundleId)];
+    if (meta) meta.bg = ids;
   }
 
   // 详情默认全量生成；传正数 detailLimit 时只取热度最高的 N 款
