@@ -82,6 +82,64 @@ const FEEDS = [
 /** 当前仍在抓取的来源（移除来源后旧快照条目一并清掉） */
 const ACTIVE_SOURCES = new Set(FEEDS.map((feed) => feed.source));
 
+/** 来源名之外，标题里常见的自称 / 简称（用于统一过滤站内自产文章） */
+const SOURCE_TITLE_ALIASES = {
+  IGN中国: ['IGN'],
+  机核: ['GCORES'],
+  游民星空: ['游民'],
+  'Automaton Media': ['Automaton'],
+  'PlayStation Blog US': ['PlayStation.Blog'],
+  'PlayStation Blog': ['PlayStation.Blog'],
+};
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 来源名去掉语言 / 地区后缀后的主名，如「IGN中国」→「IGN」、「Gamereactor 中文」→「Gamereactor」 */
+function sourceBaseName(source) {
+  return source
+    .replace(/\s+(中文|US|EU)$/i, '')
+    .replace(/(中国|中文)$/, '');
+}
+
+/** 标题过滤关键词：来源全名 + 主名 + 别名 */
+function sourceTitleKeywords(source) {
+  return [
+    ...new Set([
+      source,
+      sourceBaseName(source),
+      ...(SOURCE_TITLE_ALIASES[source] ?? []),
+    ]),
+  ];
+}
+
+/** 关键词是否出现在标题中：纯英文数字词按词边界匹配，避免 IGN 命中 design / sign 等 */
+function titleHasKeyword(title, keyword) {
+  if (!keyword) return false;
+  if (/^[A-Za-z0-9 .-]+$/.test(keyword)) {
+    return new RegExp(`\\b${escapeRegExp(keyword)}\\b`, 'i').test(title);
+  }
+  return title.toLowerCase().includes(keyword.toLowerCase());
+}
+
+/** 评测类文章标题：品牌评测（如「IGN《沙丘3》评测：7分」）是平台核心内容，不按站内自产过滤 */
+const REVIEW_TITLE_PATTERN = /评测|测评|評測|\breviews?\b/i;
+
+/**
+ * 统一过滤规则：标题含来源名 / 简称的文章（节日祝福、站内专栏、促销推荐等平台特有内容）。
+ * 评测类文章例外保留。游民列表接口与文章页均无分类字段，只能按标题识别。
+ */
+function isSourceSelfArticle(item) {
+  const title = item?.title ?? '';
+  const source = item?.source ?? '';
+  if (!title || !source) return false;
+  if (REVIEW_TITLE_PATTERN.test(title)) return false;
+  return sourceTitleKeywords(source).some((keyword) =>
+    titleHasKeyword(title, keyword),
+  );
+}
+
 /** 快照最多保留最近 7 天 */
 const DEFAULT_RETENTION_DAYS = 7;
 /** 快照最多保留 500 条，控制 JSON 体积与首屏下载耗时 */
@@ -372,6 +430,7 @@ function parseRssItems(xml, feed) {
       publishedAt: Math.floor(timestamp / 1000),
       ...(summary ? { summary } : {}),
     };
+    if (isSourceSelfArticle(item)) continue;
     if (feed.filter && !feed.filter(item)) continue;
     items.push(item);
   }
@@ -579,6 +638,7 @@ async function fetchGamersky(feed) {
         const link = normalizeArticleLink(linkMatch[1], feed.url);
         const title = plainText(linkMatch[2]);
         if (isBlockedGamerskyItem({ link, title })) continue;
+        if (isSourceSelfArticle({ source: feed.source, title })) continue;
         const timeTag = block.match(/<div[^>]*class="time"[^>]*>([\s\S]*?)<\/div>/i);
         if (!link || !title || !timeTag) continue;
         // 列表时间按北京时间展示：2026-12-23 20:12
@@ -717,6 +777,10 @@ async function main() {
     // 清理旧快照残留的正文全文（只保留标题、链接、摘要、封面等）
     if ('content' in item) delete item.content;
     if (!ACTIVE_SOURCES.has(item.source)) continue;
+    if (isSourceSelfArticle(item)) {
+      log(`清理旧快照站内自产文章：${item.title}`);
+      continue;
+    }
     if (item.source === '游民星空') {
       if (isBlockedGamerskyItem(item)) continue;
       // 清理旧快照里残留的站内工具推广文（按标题挑候选，正文确认后才删）
@@ -753,6 +817,7 @@ async function main() {
     succeeded++;
     fetchedCount += result.value.length;
     for (const item of result.value) {
+      if (isSourceSelfArticle(item)) continue;
       if (item.source === '游民星空' && isBlockedGamerskyItem(item)) continue;
       const key = linkKey(item.link);
       const prev = byKey.get(key);
